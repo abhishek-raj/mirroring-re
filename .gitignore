@@ -1,0 +1,13 @@
+# Third-party app binaries and decompiled sources
+apk/
+src/
+
+# Logs (contain HUD addresses and session details)
+*.log
+
+# Generated or downloaded video clips
+hud-test/clips/
+
+# Runtime state
+hud-dash/.control*
+__pycache__/
