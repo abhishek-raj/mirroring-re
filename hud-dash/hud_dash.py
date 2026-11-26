@@ -132,7 +132,7 @@ def split_nals(buf, final=False):
 # ---------------------------------------------------------------- location
 
 class Location(threading.Thread):
-    """Keeps the latest fix from `termux-location -r updates`."""
+    """Keeps the latest fix by polling `termux-location -r once`."""
 
     def __init__(self, fake=None):
         super().__init__(daemon=True)
@@ -159,40 +159,40 @@ class Location(threading.Thread):
                 self.fix = fix
                 self.updated = time.time()
 
-    def _once(self, provider):
+    def _once(self, provider, timeout):
+        """One fix; True if it produced a position."""
         try:
             out = subprocess.run(["termux-location", "-p", provider, "-r", "once"],
-                                 capture_output=True, timeout=40).stdout
-            self._set(json.loads(out or b"{}"))
-        except (subprocess.SubprocessError, OSError, ValueError):
-            pass
+                                 capture_output=True, timeout=timeout).stdout
+            fix = json.loads(out or b"{}")
+        except subprocess.TimeoutExpired:
+            return False
+        except (subprocess.SubprocessError, ValueError):
+            return False
+        self._set(fix)
+        return "latitude" in fix
 
     def run(self):
+        # Poll single fixes: `-r updates` in Termux:API 0.53 dies after the
+        # first fix ("JSON must have only one top-level value") and never exits.
         if self.fake:
             return
-        threading.Thread(target=self._once, args=("network",), daemon=True).start()
-        dec = json.JSONDecoder()
+        try:
+            self._once("network", 20)
+        except OSError as exc:
+            log("termux-location unavailable: %s" % exc)
+            return
+        gps_misses = 0
         while True:
-            try:
-                proc = subprocess.Popen(["termux-location", "-p", "gps", "-r", "updates"],
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-            except OSError as exc:
-                log("termux-location unavailable: %s" % exc)
-                return
-            buf = ""
-            for line in proc.stdout:
-                buf += line.decode("utf-8", "replace")
-                while True:
-                    buf = buf.lstrip()
-                    try:
-                        obj, end = dec.raw_decode(buf)
-                    except ValueError:
-                        break
-                    buf = buf[end:]
-                    if isinstance(obj, dict):
-                        self._set(obj)
-            proc.wait()
-            time.sleep(5)
+            if self._once("gps", 15):
+                gps_misses = 0
+                time.sleep(0.5)
+                continue
+            gps_misses += 1
+            if gps_misses == 1 or gps_misses % 10 == 0:
+                log("no GPS fix (%d tries), using network location" % gps_misses)
+            self._once("network", 15)
+            time.sleep(2)
 
 
 # ---------------------------------------------------------------- zoom
