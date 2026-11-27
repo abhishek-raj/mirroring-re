@@ -38,6 +38,7 @@ TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "hud-dash/0.1 (personal in-car display prototype)"
 TILE_DIR = os.path.expanduser("~/.cache/hud-dash/tiles")
 MUSIC_POLL = 3.0
+MUSIC_STALE = 120.0
 # Notification groups/tags used by media-player notifications (YouTube Music
 # uses "PlaybackNotificationsGroup").
 MEDIA_HINTS = ("playback", "media", "player", "nowplaying", "now_playing")
@@ -228,18 +229,26 @@ class NowPlaying(threading.Thread):
         self.track = None
 
     def run(self):
-        warned = False
+        # termux-notification-list sometimes prints nothing or hangs; keep the
+        # last song through such failures and back off instead of clearing it.
+        failures = 0
         while True:
             try:
                 out = subprocess.run(["termux-notification-list"], capture_output=True,
-                                     timeout=15).stdout
-                self.track = pick_now_playing(json.loads(out or b"[]"))
+                                     timeout=10).stdout
+                if not out.strip():
+                    raise ValueError("empty output")
+                self.track = pick_now_playing(json.loads(out))
+                if failures >= 3:
+                    log("now playing: notification list is back")
+                failures = 0
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                self.track = None
-                if not warned:
-                    warned = True
-                    log("now playing unavailable: %s" % exc)
-            time.sleep(MUSIC_POLL)
+                failures += 1
+                if failures == 3:
+                    log("now playing: notification list failing (%s)" % exc)
+                if failures * MUSIC_POLL >= MUSIC_STALE:
+                    self.track = None
+            time.sleep(MUSIC_POLL if failures < 3 else MUSIC_POLL * 3)
 
 
 # ---------------------------------------------------------------- zoom
