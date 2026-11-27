@@ -27,7 +27,8 @@ gateway. Close the Mirroring app first so the port is free.
 | Path | What it does |
 | --- | --- |
 | `hud-test/hud_test.py` | Phone (Termux) sender that loops a test clip. Renders a labelled color-bar clip at the size the HUD asks for (`--size` to force, `--clip` for your own 1280x720 Annex-B file, `--pregen` to prebuild). Requests are logged to `hud_requests.log`. |
-| `hud-dash/hud_dash.py` | Phone (Termux) live dashboard: clock, GPS speed and an OpenStreetMap view. Auto-zooms by speed; Zoom −/Auto/Zoom + buttons in a phone notification. `--fake LAT,LON`, `--zoom N`, `--preview out.png`. |
+| `hud-dash/hud_dash.py` | Phone (Termux) live dashboard: clock, GPS speed and an OpenStreetMap view. Auto-zooms by speed; Zoom −/Auto/Zoom + buttons in a phone notification. Shows the playing song from the media notification (`--no-music` to disable). `--fake LAT,LON`, `--zoom N`, `--preview out.png`. |
+| `hud-dash/fake_hud.py` | Pretends to be the HUD and records a sender's stream to MP4 (`--port`, `--seconds`, `--out`) to preview it on the phone. |
 | `windows-sender/hud_sender.py` | Windows desktop sender (ffmpeg `gdigrab` + low-latency libx264, ~100 ms capture-to-decode locally). `--monitor` captures a single display; capture restarts by itself after UAC prompts or the lock screen. |
 | `windows-sender/hud_virtual_display.py` | Creates a virtual monitor at the HUD's resolution (Parsec Virtual Display Driver) and keeps it alive. |
 | `windows-sender/hud_touch.py` | Uses the HUD's Bluetooth touch panel as touch input on the streamed monitor (`--monitor`, `--calibrate`, `--dump`). |
@@ -187,7 +188,8 @@ Options:
 - Python 3, ffmpeg (with libx264).
 - Windows tools: see [Windows requirements](#windows-requirements).
 - `hud_dash.py`: Pillow (`pkg install python-pillow`), the Termux:API app with
-  location permission and `pkg install termux-api`.
+  location permission and `pkg install termux-api`. For the song display, give
+  Termux:API notification access; only media-playback notifications are read.
 
 Map data © OpenStreetMap contributors. Tiles are fetched from
 `tile.openstreetmap.org` and cached in `~/.cache/hud-dash/tiles`; keep usage

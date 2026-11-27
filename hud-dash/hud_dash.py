@@ -37,6 +37,10 @@ NOTIFY_ID = "hud-dash"
 TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "hud-dash/0.1 (personal in-car display prototype)"
 TILE_DIR = os.path.expanduser("~/.cache/hud-dash/tiles")
+MUSIC_POLL = 3.0
+# Notification groups/tags used by media-player notifications (YouTube Music
+# uses "PlaybackNotificationsGroup").
+MEDIA_HINTS = ("playback", "media", "player", "nowplaying", "now_playing")
 PREFIX = os.environ.get("PREFIX", "/data/data/com.termux/files/usr")
 FONTS = [
     os.path.join(PREFIX, "share/fonts/TTF/DejaVuSans-Bold.ttf"),
@@ -199,6 +203,43 @@ class Location(threading.Thread):
                 self.no_fix = True
                 log("no location from GPS or network; is Location switched on?")
             time.sleep(2)
+
+
+# ---------------------------------------------------------------- now playing
+
+def pick_now_playing(notifications):
+    """(title, artist) from a termux-notification-list result, or None.
+
+    Only media-playback notifications are considered; everything else
+    (messages etc.) is ignored and never stored.
+    """
+    for n in notifications:
+        hint = ("%s %s" % (n.get("group") or "", n.get("tag") or "")).lower()
+        if n.get("title") and any(h in hint for h in MEDIA_HINTS):
+            return n["title"], n.get("content") or ""
+    return None
+
+
+class NowPlaying(threading.Thread):
+    """Polls `termux-notification-list` for the media notification."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.track = None
+
+    def run(self):
+        warned = False
+        while True:
+            try:
+                out = subprocess.run(["termux-notification-list"], capture_output=True,
+                                     timeout=15).stdout
+                self.track = pick_now_playing(json.loads(out or b"[]"))
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                self.track = None
+                if not warned:
+                    warned = True
+                    log("now playing unavailable: %s" % exc)
+            time.sleep(MUSIC_POLL)
 
 
 # ---------------------------------------------------------------- zoom
@@ -382,13 +423,15 @@ def load_font(size):
 
 
 class Dashboard:
-    def __init__(self, location, tiles, zoom):
+    def __init__(self, location, tiles, zoom, music=None):
         self.location = location
         self.tiles = tiles
         self.zoom = zoom
+        self.music = music
         self.f_clock = load_font(120)
         self.f_big = load_font(96)
         self.f_mid = load_font(36)
+        self.f_song = load_font(28)
         self.f_small = load_font(22)
         self.map_key = None
         self.map_img = None
@@ -430,6 +473,23 @@ class Dashboard:
             d.ellipse((cx - 14, cy - 14, cx + 14, cy + 14), fill=(30, 120, 255),
                       outline=(255, 255, 255), width=4)
 
+    def _fit(self, d, text, font, width):
+        if d.textlength(text, font=font) <= width:
+            return text
+        while text and d.textlength(text + "\u2026", font=font) > width:
+            text = text[:-1]
+        return text.rstrip() + "\u2026"
+
+    def _track(self, d, track):
+        title, artist = track
+        d.line((40, 628, PANEL_W - 40, 628), fill=(60, 65, 80), width=2)
+        d.text((40, 662), "\u266b", font=self.f_song, fill=(120, 220, 140), anchor="lm")
+        d.text((80, 662), self._fit(d, title, self.f_song, PANEL_W - 120),
+               font=self.f_song, fill=(255, 255, 255), anchor="lm")
+        if artist:
+            d.text((80, 698), self._fit(d, artist, self.f_small, PANEL_W - 120),
+                   font=self.f_small, fill=(170, 180, 200), anchor="lm")
+
     def render(self):
         fix, updated = self.location.get()
         now = time.localtime()
@@ -438,7 +498,9 @@ class Dashboard:
         if fix:
             mkey = (round(fix["latitude"], 6), round(fix["longitude"], 6),
                     round(fix.get("speed") or 0, 1), round(fix.get("bearing") or 0))
-        key = (time.strftime("%H%M%S", now), mkey, self.tiles.version, age // 10, self.zoom.label())
+        track = self.music.track if self.music else None
+        key = (time.strftime("%H%M%S", now), mkey, self.tiles.version, age // 10,
+               self.zoom.label(), track)
         if key == self.frame_key:
             return self.frame_bytes
 
@@ -483,6 +545,8 @@ class Dashboard:
         else:
             d.text((PANEL_W // 2, 420), "no GPS fix", font=self.f_mid,
                    fill=(220, 160, 80), anchor="mm")
+        if track:
+            self._track(d, track)
 
         self.frame_key, self.frame_bytes = key, img.tobytes()
         return self.frame_bytes
@@ -659,7 +723,16 @@ def self_test():
     assert zoom.value == MIN_ZOOM
     zoom.command("auto")
     loc.fix["speed"] = 0.0
-    dash = Dashboard(loc, Tiles(offline=True), zoom)
+    assert pick_now_playing([
+        {"packageName": "com.whatsapp", "group": "group_key_messages", "title": "Bob", "content": "hi"},
+        {"packageName": "x.music", "group": "", "tag": "FRESH_MUSIC", "title": "New", "content": "x"},
+        {"packageName": "x.music", "group": "PlaybackNotificationsGroup", "tag": "",
+         "title": "Die Young", "content": "Ke$ha"},
+    ]) == ("Die Young", "Ke$ha")
+    assert pick_now_playing([{"group": "group_key_messages", "title": "Bob"}]) is None
+    music = NowPlaying()
+    music.track = ("A very long song title that will not fit in the panel", "Artist")
+    dash = Dashboard(loc, Tiles(offline=True), zoom, music)
     assert len(dash.render()) == W * H * 3
     probe = socket.socket()
     probe.bind(("127.0.0.1", 0))
@@ -700,6 +773,8 @@ def main():
     p.add_argument("--port", type=int, default=PORT)
     p.add_argument("--zoom", type=int, help="fixed zoom (%d-%d); default is auto by speed" % (MIN_ZOOM, MAX_ZOOM))
     p.add_argument("--fake", help="fixed position LAT,LON instead of GPS")
+    p.add_argument("--no-music", action="store_true",
+                   help="don't show the playing song (needs Termux:API notification access)")
     p.add_argument("--preview", metavar="PNG", help="render one frame to a PNG and exit")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args()
@@ -714,7 +789,11 @@ def main():
     zoom = Zoom(loc, args.zoom, notify=not args.preview)
     zoom.start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-    dash = Dashboard(loc, tiles, zoom)
+    music = None
+    if not args.no_music:
+        music = NowPlaying()
+        music.start()
+    dash = Dashboard(loc, tiles, zoom, music)
     if args.preview:
         deadline = time.time() + 45
         while time.time() < deadline:
