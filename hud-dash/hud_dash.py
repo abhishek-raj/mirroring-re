@@ -140,6 +140,7 @@ class Location(threading.Thread):
         self.fix = None
         self.updated = 0.0
         self.error = None
+        self.no_fix = False
         self.fake = fake
         if fake:
             self.fix = {"latitude": fake[0], "longitude": fake[1], "speed": 0.0,
@@ -170,7 +171,10 @@ class Location(threading.Thread):
         except (subprocess.SubprocessError, ValueError):
             return False
         self._set(fix)
-        return "latitude" in fix
+        if "latitude" in fix:
+            self.no_fix = False
+            return True
+        return False
 
     def run(self):
         # Poll single fixes: `-r updates` in Termux:API 0.53 dies after the
@@ -191,7 +195,9 @@ class Location(threading.Thread):
             gps_misses += 1
             if gps_misses == 1 or gps_misses % 10 == 0:
                 log("no GPS fix (%d tries), using network location" % gps_misses)
-            self._once("network", 15)
+            if not self._once("network", 15) and not self.no_fix:
+                self.no_fix = True
+                log("no location from GPS or network; is Location switched on?")
             time.sleep(2)
 
 
@@ -452,6 +458,8 @@ class Dashboard:
             msg = "waiting for location\u2026"
             if self.location.error:
                 msg = "location permission needed"
+            elif self.location.no_fix:
+                msg = "no location \u2013 is Location on?"
             d.text((PANEL_W + MAP_W // 2, H // 2), msg, font=self.f_mid,
                    fill=(200, 200, 200), anchor="mm")
 
