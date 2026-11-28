@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 
 from PIL import Image, ImageDraw, ImageFont
@@ -32,12 +33,17 @@ MAP_W, MAP_H = W - PANEL_W, H
 ZOOM = 16
 MIN_ZOOM, MAX_ZOOM = 10, 19
 AUTO_HOLD = 4.0
-CONTROL = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".control")
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONTROL = os.path.join(HERE, ".control")
 NOTIFY_ID = "hud-dash"
 TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 USER_AGENT = "hud-dash/0.1 (personal in-car display prototype)"
 TILE_DIR = os.path.expanduser("~/.cache/hud-dash/tiles")
-MUSIC_POLL = 3.0
+HUD_TIMEOUT = 20.0   # the HUD sends something about every second
+GPS_PREFER = 10.0    # a GPS fix this fresh is kept over a network fix
+NO_FIX_AFTER = 30.0  # show "is Location on?" after this long without a fix
+REQUEST_STUCK = 1800  # only then give up on a pending termux-location call
+MUSIC_POLL = 5.0
 MUSIC_STALE = 120.0
 # Notification groups/tags used by media-player notifications (YouTube Music
 # uses "PlaybackNotificationsGroup").
@@ -50,8 +56,34 @@ FONTS = [
 ]
 
 
+_log_lock = threading.Lock()
+LOG_FILE = None
+LOG_MAX = 1024 * 1024
+
+
 def log(msg):
-    print(time.strftime("%H:%M:%S") + "  " + msg, flush=True)
+    line = time.strftime("%H:%M:%S") + "  " + msg
+    with _log_lock:
+        print(line, flush=True)
+        if LOG_FILE:
+            try:
+                if os.path.exists(LOG_FILE) and os.path.getsize(LOG_FILE) > LOG_MAX:
+                    os.replace(LOG_FILE, LOG_FILE + ".1")
+                with open(LOG_FILE, "a") as f:
+                    f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+            except OSError:
+                pass
+
+
+def guarded(name, fn):
+    """Run fn forever; if it raises, log the traceback and start it again."""
+    while True:
+        try:
+            fn()
+            return
+        except Exception:
+            log("%s crashed, restarting in 5 s:\n%s" % (name, traceback.format_exc().rstrip()))
+            time.sleep(5)
 
 
 # ---------------------------------------------------------------- protocol
@@ -134,10 +166,54 @@ def split_nals(buf, final=False):
         pos = nxt
 
 
+# ---------------------------------------------------------------- Termux:API
+
+def api_call(cmd, limit):
+    """Run a Termux:API command and return its stdout (b"" if it failed).
+
+    The call is left to finish on its own: killing the client does not cancel
+    the request inside Termux:API (see Location), so it is only killed after
+    `limit` seconds as a last resort. It runs in its own session so Ctrl+C
+    doesn't kill it either; it exits by itself once Termux:API answers.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    try:
+        return proc.communicate(timeout=limit)[0]
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        log("%s gave no answer in %d s; killed it" % (cmd[0], limit))
+        return b""
+
+
+def api_quiet(cmd):
+    """Fire-and-check a small Termux command; True if it ran."""
+    try:
+        subprocess.run(cmd, timeout=10, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def backoff(failures, base, cap):
+    return min(cap, base * 2 ** min(failures, 10))
+
+
 # ---------------------------------------------------------------- location
 
 class Location(threading.Thread):
-    """Keeps the latest fix by polling `termux-location -r once`."""
+    """Latest position from `termux-location -r once`.
+
+    In Termux:API 0.53 a `once` request registers a listener and blocks until
+    a fix arrives; killing the client does not remove it. Retrying on a
+    timeout therefore leaks a thread and a GPS listener inside Termux:API each
+    time until the app crashes and location stops working. So each provider
+    has at most one request in flight, and it is allowed to finish. (`-r
+    updates` is unusable: it crashes after the first fix.)
+    """
+
+    CMD = "termux-location"
 
     def __init__(self, fake=None):
         super().__init__(daemon=True)
@@ -145,65 +221,89 @@ class Location(threading.Thread):
         self.fix = None
         self.updated = 0.0
         self.error = None
-        self.no_fix = False
+        self.api_down = False
+        self.started = time.time()
         self.fake = fake
         if fake:
             self.fix = {"latitude": fake[0], "longitude": fake[1], "speed": 0.0,
                         "bearing": 0.0, "accuracy": 0.0, "provider": "fake"}
             self.updated = time.time()
 
+    @property
+    def no_fix(self):
+        return self.fix is None and time.time() - self.started > NO_FIX_AFTER
+
     def get(self):
         with self.lock:
             return (dict(self.fix) if self.fix else None), self.updated
 
-    def _set(self, fix):
-        if "error" in fix and self.error != fix["error"]:
-            self.error = fix["error"]
-            log("termux-location: %s" % self.error)
-        if "latitude" in fix and "longitude" in fix:
-            with self.lock:
-                self.fix = fix
-                self.updated = time.time()
-
-    def _once(self, provider, timeout):
-        """One fix; True if it produced a position."""
+    def _set(self, fix, provider):
+        """Store a termux-location reply; True if it held a position."""
+        err = fix.get("error") or fix.get("API_ERROR")
+        if err:
+            if err != self.error:
+                self.error = err
+                log("termux-location (%s): %s" % (provider, err))
+            return False
         try:
-            out = subprocess.run(["termux-location", "-p", provider, "-r", "once"],
-                                 capture_output=True, timeout=timeout).stdout
-            fix = json.loads(out or b"{}")
-        except subprocess.TimeoutExpired:
+            fix["latitude"] = float(fix["latitude"])
+            fix["longitude"] = float(fix["longitude"])
+        except (KeyError, TypeError, ValueError):
             return False
-        except (subprocess.SubprocessError, ValueError):
-            return False
-        self._set(fix)
-        if "latitude" in fix:
-            self.no_fix = False
-            return True
-        return False
+        fix["provider"] = fix.get("provider") or provider
+        self.error = None
+        with self.lock:
+            if (provider != "gps" and self.fix and self.fix.get("provider") == "gps"
+                    and time.time() - self.updated < GPS_PREFER):
+                return True
+            self.fix = fix
+            self.updated = time.time()
+        return True
+
+    def _request(self, provider):
+        out = api_call([self.CMD, "-p", provider, "-r", "once"], REQUEST_STUCK)
+        if not out.strip():
+            return None
+        try:
+            fix = json.loads(out)
+        except ValueError:
+            return None
+        return fix if isinstance(fix, dict) else None
+
+    def _worker(self, provider, every):
+        failures = 0
+        while True:
+            t0 = time.monotonic()
+            try:
+                fix = self._request(provider)
+            except OSError as exc:
+                log("%s unavailable (%s); is termux-api installed?" % (self.CMD, exc))
+                time.sleep(60)
+                continue
+            if fix is None:
+                # Empty reply: Termux:API crashed or was restarted. It comes
+                # back by itself; retry slowly so we don't make it worse.
+                failures += 1
+                self.api_down = failures >= 2
+                if failures in (1, 3) or failures % 20 == 0:
+                    log("termux-location (%s) returned nothing (%d in a row)" % (provider, failures))
+                time.sleep(backoff(failures, 1, 60))
+                continue
+            if failures >= 3:
+                log("termux-location (%s) is answering again" % provider)
+            failures = 0
+            self.api_down = False
+            if self._set(fix, provider):
+                time.sleep(max(0.0, every - (time.monotonic() - t0)))
+            else:
+                time.sleep(10)
 
     def run(self):
-        # Poll single fixes: `-r updates` in Termux:API 0.53 dies after the
-        # first fix ("JSON must have only one top-level value") and never exits.
         if self.fake:
             return
-        try:
-            self._once("network", 20)
-        except OSError as exc:
-            log("termux-location unavailable: %s" % exc)
-            return
-        gps_misses = 0
-        while True:
-            if self._once("gps", 15):
-                gps_misses = 0
-                time.sleep(0.5)
-                continue
-            gps_misses += 1
-            if gps_misses == 1 or gps_misses % 10 == 0:
-                log("no GPS fix (%d tries), using network location" % gps_misses)
-            if not self._once("network", 15) and not self.no_fix:
-                self.no_fix = True
-                log("no location from GPS or network; is Location switched on?")
-            time.sleep(2)
+        threading.Thread(target=guarded, args=("network location", lambda: self._worker("network", 10)),
+                         daemon=True).start()
+        guarded("GPS location", lambda: self._worker("gps", 1))
 
 
 # ---------------------------------------------------------------- now playing
@@ -214,41 +314,59 @@ def pick_now_playing(notifications):
     Only media-playback notifications are considered; everything else
     (messages etc.) is ignored and never stored.
     """
+    if not isinstance(notifications, list):
+        return None
     for n in notifications:
+        if not isinstance(n, dict):
+            continue
         hint = ("%s %s" % (n.get("group") or "", n.get("tag") or "")).lower()
-        if n.get("title") and any(h in hint for h in MEDIA_HINTS):
-            return n["title"], n.get("content") or ""
+        title, artist = n.get("title"), n.get("content")
+        if isinstance(title, str) and title.strip() and any(h in hint for h in MEDIA_HINTS):
+            return title.strip(), artist.strip() if isinstance(artist, str) else ""
     return None
 
 
 class NowPlaying(threading.Thread):
-    """Polls `termux-notification-list` for the media notification."""
+    """Polls `termux-notification-list` for the media notification.
+
+    When Termux:API's notification listener is disconnected (after it was
+    restarted, or access was revoked) every call crashes the app and prints
+    nothing, so failures back off to one try every few minutes.
+    """
+
+    CMD = "termux-notification-list"
 
     def __init__(self):
         super().__init__(daemon=True)
         self.track = None
+        self.last_ok = time.time()
 
-    def run(self):
-        # termux-notification-list sometimes prints nothing or hangs; keep the
-        # last song through such failures and back off instead of clearing it.
+    def _poll(self):
+        out = api_call([self.CMD], 60)
+        if not out.strip():
+            raise ValueError("no output")
+        return pick_now_playing(json.loads(out))
+
+    def _loop(self):
         failures = 0
         while True:
             try:
-                out = subprocess.run(["termux-notification-list"], capture_output=True,
-                                     timeout=10).stdout
-                if not out.strip():
-                    raise ValueError("empty output")
-                self.track = pick_now_playing(json.loads(out))
-                if failures >= 3:
+                self.track = self._poll()
+                self.last_ok = time.time()
+                if failures >= 2:
                     log("now playing: notification list is back")
                 failures = 0
-            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            except (OSError, ValueError) as exc:
                 failures += 1
-                if failures == 3:
-                    log("now playing: notification list failing (%s)" % exc)
-                if failures * MUSIC_POLL >= MUSIC_STALE:
+                if failures == 2:
+                    log("now playing: notification list failing (%s); is notification "
+                        "access on for Termux:API? backing off" % exc)
+                if time.time() - self.last_ok > MUSIC_STALE:
                     self.track = None
-            time.sleep(MUSIC_POLL if failures < 3 else MUSIC_POLL * 3)
+            time.sleep(MUSIC_POLL if failures < 2 else backoff(failures, MUSIC_POLL, 300))
+
+    def run(self):
+        guarded("now playing", self._loop)
 
 
 # ---------------------------------------------------------------- zoom
@@ -339,10 +457,13 @@ class Zoom(threading.Thread):
 
     def remove_notification(self):
         if self.notify:
-            subprocess.run(["termux-notification-remove", NOTIFY_ID],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                subprocess.run(["termux-notification-remove", NOTIFY_ID], timeout=10,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
-    def run(self):
+    def _loop(self):
         shown = None
         while True:
             self._poll_control()
@@ -352,6 +473,9 @@ class Zoom(threading.Thread):
                 self._post()
                 log(shown)
             time.sleep(0.3)
+
+    def run(self):
+        guarded("zoom", self._loop)
 
 
 # ---------------------------------------------------------------- map tiles
@@ -393,7 +517,8 @@ class Tiles(threading.Thread):
             self.mem.clear()
         self.mem[key] = img
 
-    def run(self):
+    def _loop(self):
+        failures = 0
         while True:
             z, x, y = self.q.get()
             p = self.path(z, x, y)
@@ -406,11 +531,19 @@ class Tiles(threading.Thread):
                     f.write(data)
                 os.replace(p + ".tmp", p)
                 self.version += 1
+                if failures >= 3:
+                    log("map tiles downloading again")
+                failures = 0
             except OSError as exc:
-                log("tile %d/%d/%d failed: %s" % (z, x, y, exc))
-                time.sleep(2)
+                failures += 1
+                if failures <= 3 or failures % 50 == 0:
+                    log("tile %d/%d/%d failed: %s" % (z, x, y, exc))
+                time.sleep(backoff(failures, 1, 30))
             finally:
                 self.pending.discard((z, x, y))
+
+    def run(self):
+        guarded("tiles", self._loop)
 
 
 def world_px(lat, lon, z):
@@ -446,6 +579,7 @@ class Dashboard:
         self.map_img = None
         self.frame_key = None
         self.frame_bytes = None
+        self.render_error = None
 
     def _map(self, fix):
         if not fix:
@@ -500,6 +634,18 @@ class Dashboard:
                    font=self.f_small, fill=(170, 180, 200), anchor="lm")
 
     def render(self):
+        """Current frame as RGB bytes; never raises (a bad frame must not stop the video)."""
+        try:
+            return self._render()
+        except Exception:
+            err = traceback.format_exc().rstrip()
+            if err != self.render_error:
+                self.render_error = err
+                log("render failed, showing the last good frame:\n" + err)
+            self.frame_key = None
+            return self.frame_bytes or bytes(W * H * 3)
+
+    def _render(self):
         fix, updated = self.location.get()
         now = time.localtime()
         age = int(time.time() - updated) if fix else -1
@@ -527,7 +673,9 @@ class Dashboard:
             d.text((W - 12, 12), zl, font=self.f_small, fill=(200, 210, 230), anchor="rt")
         else:
             msg = "waiting for location\u2026"
-            if self.location.error:
+            if self.location.api_down:
+                msg = "Termux:API not answering \u2013 retrying"
+            elif self.location.error:
                 msg = "location permission needed"
             elif self.location.no_fix:
                 msg = "no location \u2013 is Location on?"
@@ -566,9 +714,12 @@ class Dashboard:
 class Pipeline:
     """Dashboard frames -> ffmpeg (H.264) -> one VDAT packet per access unit."""
 
-    def __init__(self, dash, send):
+    live = set()  # running pipelines, so shutdown can stop their ffmpeg
+
+    def __init__(self, dash, send, on_fail=None):
         self.dash = dash
         self.send = send
+        self.on_fail = on_fail
         self.stop = threading.Event()
         self.frames = 0
         cmd = [
@@ -581,7 +732,10 @@ class Pipeline:
             "-x264-params", "repeat-headers=1:aud=1:sliced-threads=0",
             "-f", "h264", "-",
         ]
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # Own session: Ctrl+C in the terminal must not kill it mid-stream.
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     start_new_session=True)
+        Pipeline.live.add(self)
         threading.Thread(target=self._feed, daemon=True).start()
         threading.Thread(target=self._drain, daemon=True).start()
 
@@ -596,8 +750,8 @@ class Pipeline:
                     self.stop.wait(delay)
                 else:
                     nxt = time.monotonic()
-        except (BrokenPipeError, OSError, ValueError):
-            pass
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            self._failed("encoder input: %s" % exc)
         finally:
             self.close()
 
@@ -610,6 +764,7 @@ class Pipeline:
             while not self.stop.is_set():
                 chunk = self.proc.stdout.read1(65536)
                 if not chunk:
+                    self._failed("ffmpeg exited (%s)" % self.proc.poll())
                     break
                 buf += chunk
                 nals, buf = split_nals(buf)
@@ -627,15 +782,30 @@ class Pipeline:
                         self.send(sps + START + nal)
                         sent_csd = True
                     au.append(nal)
-        except (BrokenPipeError, ConnectionError, OSError):
-            pass
+        except (BrokenPipeError, ConnectionError, OSError) as exc:
+            self._failed("sending to the HUD: %s" % exc)
         finally:
             self.close()
 
+    def _failed(self, why):
+        """Unexpected end while streaming: drop the HUD so it reconnects and
+        gets a fresh encoder."""
+        if self.stop.is_set():
+            return
+        log("stream stopped (%s); dropping the HUD so it reconnects" % why)
+        self.close()
+        if self.on_fail:
+            self.on_fail()
+
     def close(self):
         self.stop.set()
+        Pipeline.live.discard(self)
         if self.proc.poll() is None:
             self.proc.kill()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 # ---------------------------------------------------------------- server
@@ -648,6 +818,15 @@ def session(conn, dash):
         with lock:
             conn.sendall(video_packet(data))
 
+    def drop():
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    # The HUD talks about once a second; silence means it is gone (car off,
+    # Wi-Fi lost) and the socket would otherwise hang for many minutes.
+    conn.settimeout(HUD_TIMEOUT)
     try:
         while True:
             item = read_frame(conn)
@@ -677,9 +856,11 @@ def session(conn, dash):
                     conn.sendall(reply_start(magic))
                 if pipe:
                     pipe.close()
-                pipe = Pipeline(dash, send)
+                pipe = Pipeline(dash, send, drop)
             else:
                 log("unhandled, head %s" % body[:16].hex())
+    except socket.timeout:
+        log("HUD silent for %d s; dropping it" % HUD_TIMEOUT)
     except (ConnectionError, ValueError, OSError) as exc:
         log("session ended: %s" % exc)
     finally:
@@ -696,17 +877,41 @@ def serve(bind, port, dash, once=False):
     except OSError as exc:
         log("cannot bind %s:%d (%s); is Mirroring or hud_test.py running?" % (bind, port, exc))
         return 1
-    srv.listen(1)
+    srv.listen(4)
     log("waiting for the HUD on %s:%d" % (bind, port))
-    while True:
-        conn, addr = srv.accept()
-        log("HUD connected from %s:%d" % addr)
-        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    current = None  # (conn, thread) of the session being served
+
+    def run_session(conn):
         try:
             session(conn, dash)
+        except Exception:
+            log("session crashed:\n" + traceback.format_exc().rstrip())
         finally:
             conn.close()
+
+    while True:
+        try:
+            conn, addr = srv.accept()
+        except OSError as exc:
+            log("accept failed: %s" % exc)
+            time.sleep(1)
+            continue
+        log("HUD connected from %s:%d" % addr)
+        # A new connection means the old one is dead (the HUD reconnects
+        # after a restart); end it so only one encoder runs.
+        if current and current[1].is_alive():
+            log("replacing the previous HUD connection")
+            try:
+                current[0].shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            current[1].join(10)
+        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        t = threading.Thread(target=run_session, args=(conn,), daemon=True)
+        t.start()
+        current = (conn, t)
         if once:
+            t.join()
             return 0
 
 
@@ -773,7 +978,109 @@ def self_test():
     assert len(payloads) >= 20, len(payloads)
     assert [n[0] & 0x1F for n in split_nals(payloads[0], True)[0]] == [7, 8]
     assert all(any(n[0] & 0x1F in (1, 5) for n in split_nals(p, True)[0]) for p in payloads[1:])
+    test_robustness(dash)
     print("self-test ok (%d packets)" % len(payloads))
+
+
+def handshake(port):
+    c = socket.create_connection(("127.0.0.1", port), timeout=5)
+    c.sendall(frame("SYNC", 1, 0, u16(3) + u16(1) + u16(2) + u16(1) + u16(0)))
+    read_frame(c)
+    c.sendall(frame("MIRR", 2, 0, token_wire("STAR") + u16(1280) + u16(720) + u32(2097152) + u32(30)))
+    read_frame(c)
+    return c
+
+
+def gets_video(c):
+    for _ in range(5):
+        item = read_frame(c)
+        if item and item[3][0:4][::-1] == b"VDAT":
+            return True
+    return False
+
+
+def closed_by_server(c, wait):
+    c.settimeout(wait)
+    try:
+        while c.recv(65536):
+            pass
+        return True
+    except (socket.timeout, ConnectionError):
+        return False
+
+
+def test_robustness(dash):
+    global HUD_TIMEOUT
+    import tempfile
+    tmp = tempfile.mkdtemp()
+    starts = os.path.join(tmp, "starts")
+
+    def stub(body):
+        path = os.path.join(tmp, "stub%d" % len(os.listdir(tmp)))
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho x >> %s\n%s\n" % (starts, body))
+        os.chmod(path, 0o755)
+        return path
+
+    # A slow fix is waited for, never retried in parallel.
+    loc = Location()
+    loc.CMD = stub('sleep 2; echo \'{"latitude": 1.5, "longitude": 2.5, "speed": 3}\'')
+    threading.Thread(target=loc._worker, args=("gps", 60), daemon=True).start()
+    time.sleep(1.5)
+    assert open(starts).read().count("x") == 1 and loc.fix is None
+    time.sleep(1.5)
+    assert loc.fix and loc.fix["latitude"] == 1.5 and loc.fix["provider"] == "gps"
+    # A fresh GPS fix wins over network; a stale one doesn't.
+    assert loc._set({"latitude": 9, "longitude": 9}, "network") and loc.fix["latitude"] == 1.5
+    loc.updated -= GPS_PREFER
+    loc._set({"latitude": 9, "longitude": 9}, "network")
+    assert loc.fix["provider"] == "network"
+    assert not loc._set({"API_ERROR": "Failed to get location"}, "gps")
+    # Termux:API dead (empty replies): flagged, retried with backoff.
+    os.remove(starts)
+    dead = Location()
+    dead.CMD = stub("true")
+    threading.Thread(target=dead._worker, args=("gps", 1), daemon=True).start()
+    time.sleep(3.5)
+    assert dead.api_down and open(starts).read().count("x") <= 3
+    assert len(Dashboard(dead, dash.tiles, dash.zoom).render()) == W * H * 3
+    # Music: bad shapes are ignored, failures keep the last song for a while.
+    assert pick_now_playing({"x": 1}) is None
+    assert pick_now_playing([None, {"group": "Playback", "title": 5}]) is None
+    music = NowPlaying()
+    music.CMD = stub("true")
+    music.track = ("Song", "Artist")
+    try:
+        music._poll()
+        raise AssertionError("empty output must fail")
+    except ValueError:
+        pass
+    # A broken render shows the last good frame instead of stopping the video.
+    good = dash.render()
+    loc_get, dash.location.get = dash.location.get, None
+    dash.frame_key = None
+    assert dash.render() == good
+    dash.location.get = loc_get
+    # Server: a reconnect replaces a dead connection; a silent HUD is dropped.
+    HUD_TIMEOUT = 2.0
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    threading.Thread(target=serve, args=("127.0.0.1", port, dash), daemon=True).start()
+    time.sleep(0.3)
+    old = handshake(port)
+    assert gets_video(old)
+    new = handshake(port)
+    assert gets_video(new) and closed_by_server(old, 5)
+    assert closed_by_server(new, HUD_TIMEOUT + 5)
+    old.close()
+    new.close()
+    HUD_TIMEOUT = 20.0
+    for pipe in list(Pipeline.live):
+        pipe.close()
+    import shutil
+    shutil.rmtree(tmp)
 
 
 def main():
@@ -784,12 +1091,19 @@ def main():
     p.add_argument("--fake", help="fixed position LAT,LON instead of GPS")
     p.add_argument("--no-music", action="store_true",
                    help="don't show the playing song (needs Termux:API notification access)")
+    p.add_argument("--log", default=os.path.join(HERE, "dash.log"),
+                   help="also log to this file, capped at 1 MB (default: %(default)s; '' to disable)")
+    p.add_argument("--no-wake-lock", action="store_true",
+                   help="don't hold a Termux wake lock (the phone may pause the stream when idle)")
     p.add_argument("--preview", metavar="PNG", help="render one frame to a PNG and exit")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args()
     if args.self_test:
         self_test()
         return
+    global LOG_FILE
+    if not args.preview:
+        LOG_FILE = args.log or None
     fake = tuple(float(v) for v in args.fake.split(",")) if args.fake else None
     loc = Location(fake)
     loc.start()
@@ -797,7 +1111,6 @@ def main():
     tiles.start()
     zoom = Zoom(loc, args.zoom, notify=not args.preview)
     zoom.start()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     music = None
     if not args.no_music:
         music = NowPlaying()
@@ -815,11 +1128,26 @@ def main():
         Image.frombytes("RGB", (W, H), dash.render()).save(args.preview)
         log("wrote %s" % args.preview)
         return
-    try:
-        rc = serve(args.bind, args.port, dash)
-    finally:
-        zoom.remove_notification()
-    sys.exit(rc or 0)
+    stop = threading.Event()
+    result = []
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    wake = not args.no_wake_lock and api_quiet(["termux-wake-lock"])
+    server = threading.Thread(target=lambda: result.append(serve(args.bind, args.port, dash)),
+                              daemon=True)
+    server.start()
+    log("running; press Ctrl+C to stop")
+    while not stop.wait(1) and server.is_alive():
+        pass
+    log("stopping")
+    for pipe in list(Pipeline.live):
+        pipe.close()
+    zoom.remove_notification()
+    if wake:
+        api_quiet(["termux-wake-unlock"])
+    sys.stdout.flush()
+    # Daemon threads may be blocked in Termux:API calls; don't wait for them.
+    os._exit(result[0] if result else 0)
 
 
 if __name__ == "__main__":

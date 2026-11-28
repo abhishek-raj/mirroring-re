@@ -28,6 +28,7 @@ gateway. Close the Mirroring app first so the port is free.
 | --- | --- |
 | `hud-test/hud_test.py` | Phone (Termux) sender that loops a test clip. Renders a labelled color-bar clip at the size the HUD asks for (`--size` to force, `--clip` for your own 1280x720 Annex-B file, `--pregen` to prebuild). Requests are logged to `hud_requests.log`. |
 | `hud-dash/hud_dash.py` | Phone (Termux) live dashboard: clock, GPS speed and an OpenStreetMap view. Auto-zooms by speed; Zoom −/Auto/Zoom + buttons in a phone notification. Shows the playing song from the media notification (`--no-music` to disable). `--fake LAT,LON`, `--zoom N`, `--preview out.png`. |
+| `hud-dash/run.sh` | Everyday launcher for `hud_dash.py`: restarts it if it exits unexpectedly. Stop with Ctrl+C. |
 | `hud-dash/fake_hud.py` | Pretends to be the HUD and records a sender's stream to MP4 (`--port`, `--seconds`, `--out`) to preview it on the phone. |
 | `windows-sender/hud_sender.py` | Windows desktop sender (ffmpeg `gdigrab` + low-latency libx264, ~100 ms capture-to-decode locally). `--monitor` captures a single display; capture restarts by itself after UAC prompts or the lock screen. |
 | `windows-sender/hud_virtual_display.py` | Creates a virtual monitor at the HUD's resolution (Parsec Virtual Display Driver) and keeps it alive. |
@@ -194,3 +195,20 @@ Options:
 Map data © OpenStreetMap contributors. Tiles are fetched from
 `tile.openstreetmap.org` and cached in `~/.cache/hud-dash/tiles`; keep usage
 light per the OSM tile policy.
+
+## Everyday use (`hud-dash`)
+
+```sh
+cd hud-dash && ./run.sh        # Ctrl+C to quit
+```
+
+- Holds a Termux wake lock while running (`--no-wake-lock` to skip) and logs
+  to `hud-dash/dash.log` (capped at 1 MB, previous kept as `dash.log.1`).
+- If the car is switched off, the HUD connection is dropped after 20 s of
+  silence; when it comes back its new connection replaces any stale one.
+- Termux:API 0.53 leaks a GPS listener every time a `termux-location -r once`
+  call is abandoned, and crashes after enough of them. The dashboard
+  therefore keeps one request per provider in flight and never kills it, and
+  backs off when Termux:API returns nothing (shown on the HUD as "Termux:API
+  not answering"). Notification reads for the song back off the same way.
+
