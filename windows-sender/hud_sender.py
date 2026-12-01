@@ -12,6 +12,7 @@ it is not also bound to this port.
 
 Requires ffmpeg on PATH for capture. --no-video only logs the handshake,
 which is the right first test in the car.
+Use --list-monitors and --monitor DISPLAYn to capture only one monitor.
 """
 
 import argparse
@@ -88,6 +89,61 @@ def screen_size():
     return (user32.GetSystemMetrics(0), user32.GetSystemMetrics(1))
 
 
+def monitors():
+    if sys.platform != "win32":
+        raise ValueError("monitor selection requires Windows")
+    import ctypes
+    from ctypes import wintypes
+
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD),
+            ("monitor", wintypes.RECT),
+            ("work", wintypes.RECT),
+            ("flags", wintypes.DWORD),
+            ("device", wintypes.WCHAR * 32),
+        ]
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.SetProcessDPIAware()
+    callback_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+        ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+    user32.GetMonitorInfoW.argtypes = [
+        wintypes.HMONITOR, ctypes.POINTER(MonitorInfo)]
+    user32.EnumDisplayMonitors.argtypes = [
+        wintypes.HDC, ctypes.POINTER(wintypes.RECT),
+        callback_type, wintypes.LPARAM]
+    found = []
+    errors = []
+
+    def collect(handle, dc, rect, data):
+        info = MonitorInfo()
+        info.size = ctypes.sizeof(info)
+        if not user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+            errors.append(ctypes.WinError(ctypes.get_last_error()))
+            return False
+        r = info.monitor
+        found.append((info.device, (r.left, r.top, r.right - r.left,
+                                   r.bottom - r.top), bool(info.flags & 1)))
+        return True
+
+    if not user32.EnumDisplayMonitors(None, None, callback_type(collect), 0):
+        if errors:
+            raise errors[0]
+        raise ctypes.WinError(ctypes.get_last_error())
+    return found
+
+
+def monitor_region(name):
+    for device, region, primary in monitors():
+        if (name.lower() == device.rsplit("\\", 1)[-1].lower()
+                or name.lower() == device.lower()
+                or (name.lower() == "primary" and primary)):
+            return region
+    raise ValueError("monitor not found: %s (use --list-monitors)" % name)
+
+
 def split_nals(buf, final=False):
     """Split Annex-B data on 3- or 4-byte start codes.
 
@@ -113,70 +169,154 @@ def split_nals(buf, final=False):
         pos = nxt
 
 
+def read_stream(stream, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def read_flv_video(stream):
+    """Yield ("config", (sps, pps)) and ("frame", [nal, ...]) from FLV H.264.
+
+    Each FLV video tag holds exactly one access unit.
+    """
+    header = read_stream(stream, 9)
+    if header is None:
+        return
+    if header[:3] != b"FLV":
+        raise ValueError("ffmpeg output is not FLV")
+    (offset,) = struct.unpack(">I", header[5:9])
+    if read_stream(stream, offset - 9 + 4) is None:
+        return
+    length_size = 4
+    while True:
+        tag = read_stream(stream, 11)
+        if tag is None:
+            return
+        size = int.from_bytes(tag[1:4], "big")
+        body = read_stream(stream, size + 4)
+        if body is None:
+            return
+        body = body[:size]
+        if tag[0] != 9 or len(body) < 5 or body[0] & 0x0F != 7:
+            continue
+        payload = body[5:]
+        if body[1] == 0:
+            length_size = (payload[4] & 3) + 1
+            pos = 5
+            sets = []
+            for mask in (0x1F, 0xFF):
+                count = payload[pos] & mask
+                pos += 1
+                items = []
+                for _ in range(count):
+                    (n,) = struct.unpack_from(">H", payload, pos)
+                    items.append(payload[pos + 2:pos + 2 + n])
+                    pos += 2 + n
+                sets.append(items)
+            if sets[0] and sets[1]:
+                yield "config", (sets[0][0], sets[1][0])
+        elif body[1] == 1:
+            nals = []
+            pos = 0
+            while pos + length_size <= len(payload):
+                n = int.from_bytes(payload[pos:pos + length_size], "big")
+                nals.append(payload[pos + length_size:pos + length_size + n])
+                pos += length_size + n
+            yield "frame", nals
+
+
 class Encoder(threading.Thread):
-    def __init__(self, send_video, width, height, fps, bitrate):
+    def __init__(self, send_video, width, height, fps, bitrate, capture=None):
         super().__init__(daemon=True)
         self.send_video = send_video
         self.width = width
         self.height = height
         self.fps = fps
         self.bitrate = bitrate
+        self.capture = capture
         self.proc = None
+        self.csd = None
+        self.restart_delay = 1.0
         self.stop = threading.Event()
 
     def _spawn(self, cmd):
         return subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
-    def run(self):
-        cmd = [
+    def command(self):
+        capture_options = []
+        if self.capture:
+            x, y, width, height = self.capture
+            capture_options = [
+                "-offset_x", str(x), "-offset_y", str(y),
+                "-video_size", "%dx%d" % (width, height),
+            ]
+        # zerolatency drops x264's lookahead; one thread keeps a single slice
+        # per frame without frame-thread delay. The small VBV buffer stops rate
+        # control from queueing up to a second of video. FLV marks the end of
+        # each frame, so it can be sent without waiting for the next one.
+        return [
             "ffmpeg", "-hide_banner", "-loglevel", "error",
-            "-f", "gdigrab", "-framerate", str(self.fps), "-i", "desktop",
+            "-fflags", "nobuffer",
+            "-f", "gdigrab", "-framerate", str(self.fps),
+        ] + capture_options + [
+            "-i", "desktop",
             "-vf", "scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2" % (
                 self.width, self.height, self.width, self.height),
-            "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+            "-profile:v", "baseline", "-pix_fmt", "yuv420p",
             "-bf", "0", "-g", str(self.fps), "-keyint_min", str(self.fps),
             "-b:v", str(self.bitrate), "-maxrate", str(self.bitrate),
-            "-bufsize", str(self.bitrate),
-            "-x264-params", "repeat-headers=1:aud=1",
-            "-f", "h264", "-",
+            "-bufsize", str(max(1, self.bitrate // max(1, self.fps) * 4)),
+            "-x264-params", "repeat-headers=1:sliced-threads=0:threads=1",
+            "-flush_packets", "1",
+            "-f", "flv", "-flvflags", "no_duration_filesize", "-",
         ]
-        try:
-            self.proc = self._spawn(cmd)
-        except FileNotFoundError:
-            print("ffmpeg not on PATH; handshake only", file=sys.stderr)
-            return
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
-        buf = b""
-        sps = pps = None
-        sent_csd = False
-        prefix = b""
+
+    def run(self):
+        # gdigrab fails while the secure desktop (UAC, lock screen) is shown,
+        # so restart capture instead of leaving the HUD on a frozen frame.
+        self.csd = None
         try:
             while not self.stop.is_set():
-                chunk = self.proc.stdout.read1(65536)
-                if not chunk:
+                try:
+                    self.proc = self._spawn(self.command())
+                except FileNotFoundError:
+                    print("ffmpeg not on PATH; handshake only", file=sys.stderr)
+                    return
+                self._stream()
+                if self.restart_delay is None or self.stop.wait(self.restart_delay):
                     break
-                buf += chunk
-                nals, buf = split_nals(buf)
-                for nal in nals:
-                    kind = nal[0] & 0x1F
-                    raw = START + nal
-                    if kind == 9:
-                        continue
-                    if kind == 7:
-                        sps = raw
-                    elif kind == 8:
-                        pps = raw
-                        if sps and not sent_csd:
-                            self.send_video(sps + pps)
-                            sent_csd = True
-                    if kind in (1, 5):
-                        if sent_csd:
-                            self.send_video(prefix + raw)
-                        prefix = b""
-                    else:
-                        prefix += raw
+                print("capture stopped; restarting ffmpeg", file=sys.stderr)
         finally:
             self.close()
+
+    def _stream(self):
+        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        try:
+            for kind, data in read_flv_video(self.proc.stdout):
+                if self.stop.is_set():
+                    break
+                if kind == "config":
+                    if self.csd is None:
+                        self.send_video(START + data[0] + START + data[1])
+                    self.csd = data
+                    continue
+                csd = self.csd
+                nals = [n for n in data if n and n[0] & 0x1F != 9]
+                kinds = {n[0] & 0x1F for n in nals}
+                if csd is None or not kinds & {1, 5}:
+                    continue
+                if 5 in kinds and 7 not in kinds:
+                    nals = list(csd) + nals
+                self.send_video(b"".join(START + n for n in nals))
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
 
     def _drain_stderr(self):
         for line in self.proc.stderr:
@@ -209,7 +349,7 @@ def serve(conn, args):
     lock = threading.Lock()
 
     def send_video(data):
-        pkt = video_packet(data)
+        pkt = video_packet(data, args.angle)
         with lock:
             conn.sendall(pkt)
 
@@ -252,15 +392,18 @@ def serve(conn, args):
                     bitrate = 8000000
                 if fps <= 0 or fps > 60:
                     fps = 30
-                sw, sh = screen_size()
+                capture = monitor_region(args.monitor) if args.monitor else None
+                sw, sh = capture[2:] if capture else screen_size()
                 print("  start %dx%d @ %dfps %dbps (screen %dx%d)" % (vw, vh, fps, bitrate, sw, sh), file=sys.stderr)
+                if capture:
+                    print("  capture %s: %s" % (args.monitor, capture), file=sys.stderr)
                 with lock:
                     conn.sendall(reply_start(magic, vw, vh, bitrate, sw, sh))
                 if args.no_video:
                     continue
                 if encoder:
                     encoder.close()
-                encoder = Encoder(send_video, vw, vh, fps, bitrate)
+                encoder = Encoder(send_video, vw, vh, fps, bitrate, capture)
                 encoder.start()
             elif name == "TCP_":
                 print("  ignoring TCP relay request", file=sys.stderr)
@@ -272,6 +415,31 @@ def serve(conn, args):
 
 
 def self_test():
+    from unittest.mock import patch
+
+    sample_monitors = [
+        (r"\\.\DISPLAY3", (-1280, -141, 1280, 720), False),
+        (r"\\.\DISPLAY1", (0, 0, 1920, 1080), True),
+    ]
+    with patch(__name__ + ".monitors", return_value=sample_monitors):
+        assert monitor_region("display3") == (-1280, -141, 1280, 720)
+        assert monitor_region(r"\\.\DISPLAY3") == (-1280, -141, 1280, 720)
+        assert monitor_region("primary") == (0, 0, 1920, 1080)
+        try:
+            monitor_region("DISPLAY999")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("missing monitor should fail")
+    enc = Encoder(lambda data: None, 1280, 720, 30, 2000000,
+                  capture=(-1280, -141, 1280, 720))
+    command = enc.command()
+    capture_at = command.index("-offset_x")
+    assert command[capture_at:capture_at + 6] == [
+        "-offset_x", "-1280", "-offset_y", "-141", "-video_size", "1280x720"]
+    assert capture_at + 6 == command.index("-i")
+    assert "-offset_x" not in Encoder(
+        lambda data: None, 1280, 720, 30, 2000000).command()
     pkt = reply_start(0x11111111, 1280, 720, 8000000, 1920, 1080)
     (length,) = struct.unpack_from("<I", pkt)
     assert length == len(pkt)
@@ -286,20 +454,13 @@ def self_test():
     nals, rest = split_nals(sample)
     assert nals == [b"\x67\x42", b"\x68\xce", b"\x65\x88"]
     assert rest == START
-    clip = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hud-test", "test.h264")
-    if os.path.exists(clip):
-        data = open(clip, "rb").read()
 
-        class Feed:
-            pos = 0
+    import io
+    import shutil
 
-            def read1(self, n):
-                out = data[self.pos:self.pos + 4096]
-                self.pos += 4096
-                return out
-
+    def replay(flv):
         class Proc:
-            stdout = Feed()
+            stdout = io.BytesIO(flv)
             stderr = []
 
             def poll(self):
@@ -308,10 +469,62 @@ def self_test():
         sent = []
         enc = Encoder(sent.append, 1280, 720, 30, 2000000)
         enc._spawn = lambda cmd: Proc()
+        enc.restart_delay = None
         enc.run()
+        return sent
+
+    def tag(kind, body):
+        return (bytes([kind]) + len(body).to_bytes(3, "big") + bytes(7)
+                + body + (11 + len(body)).to_bytes(4, "big"))
+
+    def avcc(*nals):
+        return b"".join(len(n).to_bytes(4, "big") + n for n in nals)
+
+    sps, pps = b"\x67\x42\x00\x1f", b"\x68\xce\x38\x80"
+    config = (b"\x01\x42\x00\x1f\xff\xe1" + len(sps).to_bytes(2, "big") + sps
+              + b"\x01" + len(pps).to_bytes(2, "big") + pps)
+    flv = (b"FLV\x01\x01" + (9).to_bytes(4, "big") + bytes(4)
+           + tag(18, b"\x02")
+           + tag(9, b"\x17\x00\x00\x00\x00" + config)
+           + tag(9, b"\x17\x01\x00\x00\x00" + avcc(
+               b"\x09\xf0", b"\x06\x05", b"\x65\x88", b"\x65\x99"))
+           + tag(9, b"\x27\x01\x00\x00\x00" + avcc(b"\x09\xf0", b"\x41\x9a")))
+    assert replay(flv) == [
+        START + sps + START + pps,
+        START + sps + START + pps + START + b"\x06\x05"
+        + START + b"\x65\x88" + START + b"\x65\x99",
+        START + b"\x41\x9a",
+    ]
+    runs = []
+
+    def respawn(cmd):
+        runs.append(cmd)
+        if len(runs) == 3:
+            restarted.stop.set()
+        return type("Proc", (), {"stdout": io.BytesIO(flv), "stderr": [],
+                                 "poll": lambda self: 0})()
+
+    sent = []
+    restarted = Encoder(sent.append, 1280, 720, 30, 2000000)
+    restarted._spawn = respawn
+    restarted.restart_delay = 0
+    restarted.run()
+    # Later runs continue the stream without another config packet.
+    assert len(runs) == 3 and len(sent) == 5, (len(runs), len(sent))
+    clip = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "hud-test", "test.h264")
+    if os.path.exists(clip) and shutil.which("ffmpeg"):
+        flv = subprocess.run([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-r", "30",
+            "-f", "h264", "-i", clip, "-c", "copy",
+            "-f", "flv", "-flvflags", "no_duration_filesize", "-",
+        ], stdout=subprocess.PIPE, check=True).stdout
+        sent = replay(flv)
         assert [n[0] & 0x1F for n in split_nals(sent[0], True)[0]] == [7, 8]
-        assert len(sent) == 60, len(sent)
-        assert all(n[0] & 0x1F != 9 for pkt in sent for n in split_nals(pkt, True)[0])
+        assert len(sent) == 61, len(sent)
+        for pkt in sent[1:]:
+            kinds = [n[0] & 0x1F for n in split_nals(pkt, True)[0]]
+            assert 9 not in kinds
+            assert sum(k in (1, 5) for k in kinds) == 1, kinds
         print("clip replay: csd + %d frames" % (len(sent) - 1))
     print("self-test ok")
 
@@ -321,12 +534,28 @@ def main():
     p.add_argument("--bind", default="0.0.0.0")
     p.add_argument("--port", type=int, default=PORT)
     p.add_argument("--bitrate", type=int, default=0, help="override HUD bitrate, bits/sec")
+    p.add_argument("--angle", type=int, default=90,
+                   help="VDAT orientation; 90 = landscape, so the HUD accepts touches on the whole "
+                        "screen (0 limits touch to a portrait-phone strip in the middle)")
     p.add_argument("--no-video", action="store_true", help="handshake only, do not capture")
+    p.add_argument("--list-monitors", action="store_true", help="list Windows monitor names and capture rectangles")
+    p.add_argument("--monitor", help="capture only DISPLAYn (or primary), including a virtual monitor")
     p.add_argument("--self-test", action="store_true")
     args = p.parse_args()
     if args.self_test:
         self_test()
         return
+    if args.list_monitors:
+        for device, region, primary in monitors():
+            print("%s: %dx%d at (%d, %d)%s" % (
+                device, region[2], region[3], region[0], region[1],
+                " primary" if primary else ""))
+        return
+    if args.monitor:
+        try:
+            monitor_region(args.monitor)
+        except (ValueError, OSError) as exc:
+            p.error(str(exc))
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((args.bind, args.port))
