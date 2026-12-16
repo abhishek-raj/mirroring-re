@@ -57,6 +57,7 @@ import android.location.LocationManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.MutableState
@@ -80,8 +81,27 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        open += this
         if (savedInstanceState == null) shared.value = sharedText(intent)
         setContent { HudTheme { MainScreen(shared) } }
+    }
+
+    override fun onDestroy() {
+        open -= this
+        super.onDestroy()
+    }
+
+    companion object {
+        /** Live instances (main thread); sharing from another app can open a second one. */
+        private val open = mutableSetOf<MainActivity>()
+
+        /** Stops the dashboard, navigation and voice, and closes the app. Main thread only. */
+        @JvmStatic
+        fun quit(c: Context) {
+            Navigator.INSTANCE.stop()
+            c.stopService(Intent(c, HudService::class.java))
+            open.toList().forEach { it.finishAndRemoveTask() }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -193,6 +213,7 @@ private fun MainScreen(shared: MutableState<String?>) {
         context.stopService(Intent(context, HudService::class.java))
         state = readState(context)
     }
+    val quit = { MainActivity.quit(context) }
 
     val scope = rememberCoroutineScope()
     var query by rememberSaveable { mutableStateOf("") }
@@ -274,7 +295,7 @@ private fun MainScreen(shared: MutableState<String?>) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            StatusCard(state, start, stop)
+            StatusCard(state, start, stop, quit)
 
             SectionTitle("Navigate")
             NavCard(
@@ -348,7 +369,7 @@ private fun MainScreen(shared: MutableState<String?>) {
 }
 
 @Composable
-private fun StatusCard(state: UiState, start: () -> Unit, stop: () -> Unit) {
+private fun StatusCard(state: UiState, start: () -> Unit, stop: () -> Unit, quit: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val (container, content) = when {
         state.streaming -> scheme.primaryContainer to scheme.onPrimaryContainer
@@ -382,6 +403,7 @@ private fun StatusCard(state: UiState, start: () -> Unit, stop: () -> Unit) {
             } else {
                 Button(onClick = start, modifier = Modifier.fillMaxWidth()) { Text("Start dashboard") }
             }
+            OutlinedButton(onClick = quit, modifier = Modifier.fillMaxWidth()) { Text("Quit") }
         }
     }
 }

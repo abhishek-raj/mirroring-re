@@ -31,6 +31,7 @@ public final class HudService extends Service {
     static final String ACTION_ZOOM_OUT = "dev.rajab.huddash.ZOOM_OUT";
     static final String ACTION_ZOOM_AUTO = "dev.rajab.huddash.ZOOM_AUTO";
     static final String ACTION_END_NAV = "dev.rajab.huddash.END_NAV";
+    static final String ACTION_QUIT = "dev.rajab.huddash.QUIT";
     private static final String CHANNEL = "hud";
     private static final int NOTIFICATION_ID = 1;
     private static final long TICK_MS = 500;
@@ -134,6 +135,8 @@ public final class HudService extends Service {
         String a = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(a)) {
             stopSelf();
+        } else if (ACTION_QUIT.equals(a)) {
+            MainActivity.quit(this);
         } else if (ACTION_ZOOM_IN.equals(a)) {
             zoom.zoomIn();
         } else if (ACTION_ZOOM_OUT.equals(a)) {
@@ -324,7 +327,7 @@ public final class HudService extends Service {
         } else {
             b.addAction(action("Auto", ACTION_ZOOM_AUTO, 2)).addAction(action("Zoom +", ACTION_ZOOM_IN, 3));
         }
-        return b.addAction(action("Stop", ACTION_STOP, 4)).build();
+        return b.addAction(action("Quit", ACTION_QUIT, 4)).build();
     }
 
     private Notification.Action action(String label, String act, int req) {

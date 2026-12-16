@@ -219,6 +219,8 @@ Setup in the app:
 
 Tap **Start dashboard**, then switch the HUD on. The app listens on port 28329
 like Mirroring and `hud_dash.py`, so only one of them can run at a time.
+**Quit** (in the app or the notification) stops the stream, GPS, navigation
+and voice and closes the app, for example if the phone gets hot.
 
 ### Navigation
 
