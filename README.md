@@ -29,6 +29,7 @@ gateway. Close the Mirroring app first so the port is free.
 | `hud-test/hud_test.py` | Phone (Termux) sender that loops a test clip. Renders a labelled color-bar clip at the size the HUD asks for (`--size` to force, `--clip` for your own 1280x720 Annex-B file, `--pregen` to prebuild). Requests are logged to `hud_requests.log`. |
 | `hud-dash/hud_dash.py` | Phone (Termux) live dashboard: clock, GPS speed and an OpenStreetMap view. Auto-zooms by speed; Zoom −/Auto/Zoom + buttons in a phone notification. Shows the playing song from the media notification (`--no-music` to disable). `--fake LAT,LON`, `--zoom N`, `--preview out.png`. |
 | `hud-dash/run.sh` | Everyday launcher for `hud_dash.py`: restarts it if it exits unexpectedly. Stop with Ctrl+C. |
+| `hud-android/` | Native Android app (HUD Dash) with the same dashboard, no Termux needed. Uses the HUD's Bluetooth touch panel for the map. See [Android app](#android-app-hud-android). |
 | `hud-dash/fake_hud.py` | Pretends to be the HUD and records a sender's stream to MP4 (`--port`, `--seconds`, `--out`) to preview it on the phone. |
 | `windows-sender/hud_sender.py` | Windows desktop sender (ffmpeg `gdigrab` + low-latency libx264, ~100 ms capture-to-decode locally). `--monitor` captures a single display; capture restarts by itself after UAC prompts or the lock screen. |
 | `windows-sender/hud_virtual_display.py` | Creates a virtual monitor at the HUD's resolution (Parsec Virtual Display Driver) and keeps it alive. |
@@ -195,6 +196,43 @@ Options:
 Map data © OpenStreetMap contributors. Tiles are fetched from
 `tile.openstreetmap.org` and cached in `~/.cache/hud-dash/tiles`; keep usage
 light per the OSM tile policy.
+
+## Android app (`hud-android`)
+
+HUD Dash is a native app (Android 14+) that streams the dashboard (clock, GPS
+speed, map, now playing) to the HUD.
+
+```sh
+cd hud-android && ./gradlew testDebugUnitTest assembleDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Setup in the app:
+
+- **Location**: speed, map position and auto zoom.
+- **Song display** (optional): notification access. Only the media player's
+  title and artist are read, never notifications.
+- **HUD touch** (optional): turn on the "HUD Dash touch" accessibility
+  service. It reads no screen content. If Android says the setting is
+  restricted (sideloaded app), open App info, tap ⋮ → Allow restricted
+  settings, then try again.
+
+Tap **Start dashboard**, then switch the HUD on. The app listens on port 28329
+like Mirroring and `hud_dash.py`, so only one of them can run at a time.
+
+### HUD touch and the phone screen
+
+Android can't route an external touchscreen to a different display without
+adb or root. A normal app also can't capture one touchscreen and leave the
+other alone. While the HUD streams, the app captures all touch:
+
+- **Default**: phone touch is paused. A toast says so. Hold volume-down to
+  turn HUD touch off and on.
+- **Auto-switch touch** (Options): touching the phone hands touch back to
+  the phone. The app returns to HUD touch after 10 s without a phone touch,
+  or when the screen turns off. The first phone tap only switches modes, so
+  tap again. Touching the HUD switches straight back. That first HUD touch
+  also lands on the phone screen, because the gesture had already started.
 
 ## Everyday use (`hud-dash`)
 

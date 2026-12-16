@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">HUD Dash</string>
+    <string name="touch_service_label">HUD Dash touch</string>
+    <string name="touch_service_description">Lets the car display\'s touch panel control the HUD Dash map (zoom buttons, dragging). While the car display is streaming, phone touches are paused (or, with auto-switch, touching the phone hands touch back to it); hold volume-down to toggle. Reads no screen content.</string>
+</resources>
