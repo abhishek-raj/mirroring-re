@@ -279,6 +279,17 @@ public class LogicTest {
     }
 
     @Test
+    public void searchResultsNearestFirst() {
+        java.util.List<NavApi.Place> sorted = NavApi.nearestFirst(java.util.Arrays.asList(
+                new NavApi.Place("far", "", 17.60, 78.34),
+                new NavApi.Place("near", "", 17.43, 78.34),
+                new NavApi.Place("mid", "", 17.30, 78.34)), 17.42, 78.34);
+        assertEquals("near", sorted.get(0).name);
+        assertEquals("mid", sorted.get(1).name);
+        assertEquals("far", sorted.get(2).name);
+    }
+
+    @Test
     public void sharedDestinations() {
         NavApi.Shared s = NavApi.parseShared("geo:0,0?q=48.8584,2.2945(Eiffel Tower)");
         assertTrue(s.hasCoords());

@@ -206,8 +206,10 @@ private fun MainScreen(shared: MutableState<String?>) {
         if (HudService.instance == null) start()
         state = readState(context)
     }
+    var searchId by remember { mutableStateOf(0) }
     val search = { q: String ->
         if (q.isNotBlank()) {
+            val id = ++searchId
             scope.launch {
                 searchMessage = "Searching\u2026"
                 results = emptyList()
@@ -217,10 +219,12 @@ private fun MainScreen(shared: MutableState<String?>) {
                     val found = withContext(Dispatchers.IO) {
                         NavApi.search(q.trim(), loc?.latitude ?: Double.NaN, loc?.longitude ?: Double.NaN)
                     }
-                    results = found
-                    searchMessage = if (found.isEmpty()) "Nothing found" else null
+                    if (id == searchId) {
+                        results = found
+                        searchMessage = if (found.isEmpty()) "Nothing found" else null
+                    }
                 } catch (e: IOException) {
-                    searchMessage = "Search failed: ${e.message}"
+                    if (id == searchId) searchMessage = "Search failed: ${e.message}"
                 }
             }
         }
@@ -421,6 +425,7 @@ private fun NavCard(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text("Where to?") },
+                placeholder = { Text("A place, address, or e.g. fuel, hospital") },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = {
                     keyboard?.hide()

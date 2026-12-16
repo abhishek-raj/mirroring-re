@@ -91,14 +91,48 @@ final class NavApi {
         }
     }
 
-    /** Place search, preferring results near (lat, lon) when known (NaN otherwise). */
+    /** Half-widths in degrees of the nearby search boxes, tried in order (~10 km, ~50 km). */
+    private static final double[] NEARBY_BOXES = {0.1, 0.5};
+
+    /**
+     * Place search. With a position, only places inside a box around it are returned, widening
+     * the box (then searching everywhere) until something is found; results are nearest first.
+     */
     static List<Place> search(String q, double lat, double lon) throws IOException {
-        StringBuilder url = new StringBuilder(NOMINATIM).append("?format=jsonv2&limit=8&q=")
-                .append(URLEncoder.encode(q, "UTF-8"));
-        if (!Double.isNaN(lat)) {
-            url.append(String.format(Locale.ROOT, "&viewbox=%.4f,%.4f,%.4f,%.4f", lon - 0.5, lat + 0.5, lon + 0.5, lat - 0.5));
+        String base = NOMINATIM + "?format=jsonv2&limit=10&q=" + URLEncoder.encode(q, "UTF-8");
+        if (Double.isNaN(lat)) return parsePlaces(nominatim(base));
+        for (double d : NEARBY_BOXES) {
+            List<Place> found = parsePlaces(nominatim(base + String.format(Locale.ROOT,
+                    "&bounded=1&viewbox=%.4f,%.4f,%.4f,%.4f", lon - d, lat + d, lon + d, lat - d)));
+            if (!found.isEmpty()) return nearestFirst(found, lat, lon);
         }
-        return parsePlaces(get(url.toString()));
+        return nearestFirst(parsePlaces(nominatim(base)), lat, lon);
+    }
+
+    static List<Place> nearestFirst(List<Place> places, double lat, double lon) {
+        List<Place> out = new ArrayList<>(places);
+        out.sort((a, b) -> Double.compare(Route.distance(lat, lon, a.lat, a.lon), Route.distance(lat, lon, b.lat, b.lon)));
+        return out;
+    }
+
+    private static long lastNominatim;
+
+    /** Nominatim allows at most one request per second, across all searches. */
+    private static synchronized String nominatim(String url) throws IOException {
+        long wait = lastNominatim + 1100 - System.currentTimeMillis();
+        if (wait > 0) {
+            try {
+                Thread.sleep(wait);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted");
+            }
+        }
+        try {
+            return get(url);
+        } finally {
+            lastNominatim = System.currentTimeMillis();
+        }
     }
 
     static List<Place> parsePlaces(String json) throws IOException {

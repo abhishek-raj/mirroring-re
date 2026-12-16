@@ -225,6 +225,9 @@ like Mirroring and `hud_dash.py`, so only one of them can run at a time.
 - **Set a destination:** search in the Navigate card, or share a place from
   Google Maps (Share → HUD Dash). `geo:` and `google.navigation:` links work
   too.
+- **Search is nearby first:** it looks within about 10 km of you, then about
+  50 km, then everywhere, and lists the nearest results first. Category words
+  such as "fuel", "hospital" or "restaurant" find places of that kind nearby.
 - **On the HUD:**
   - a turn arrow, the distance to the turn, the instruction and the street;
   - the route line on the map;
