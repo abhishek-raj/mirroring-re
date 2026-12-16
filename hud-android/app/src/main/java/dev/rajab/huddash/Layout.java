@@ -16,6 +16,11 @@ final class Layout {
     static final int ZOOM_IN_Y = 250;
     static final int ZOOM_OUT_Y = 360;
     static final int RECENTRE_Y = H - 120;
+    /** End-navigation button, top right of the panel (needs a second tap to confirm). */
+    static final int END_X = PANEL_W - 50;
+    static final int END_Y = 50;
+    static final int END_R = 30;
+    static final long END_CONFIRM_MS = 4000;
 
     private Layout() {}
 

@@ -29,7 +29,7 @@ gateway. Close the Mirroring app first so the port is free.
 | `hud-test/hud_test.py` | Phone (Termux) sender that loops a test clip. Renders a labelled color-bar clip at the size the HUD asks for (`--size` to force, `--clip` for your own 1280x720 Annex-B file, `--pregen` to prebuild). Requests are logged to `hud_requests.log`. |
 | `hud-dash/hud_dash.py` | Phone (Termux) live dashboard: clock, GPS speed and an OpenStreetMap view. Auto-zooms by speed; Zoom −/Auto/Zoom + buttons in a phone notification. Shows the playing song from the media notification (`--no-music` to disable). `--fake LAT,LON`, `--zoom N`, `--preview out.png`. |
 | `hud-dash/run.sh` | Everyday launcher for `hud_dash.py`: restarts it if it exits unexpectedly. Stop with Ctrl+C. |
-| `hud-android/` | Native Android app (HUD Dash) with the same dashboard, no Termux needed. Uses the HUD's Bluetooth touch panel for the map. See [Android app](#android-app-hud-android). |
+| `hud-android/` | Native Android app (HUD Dash) with the same dashboard plus turn-by-turn navigation, no Termux needed. Uses the HUD's Bluetooth touch panel for the map. See [Android app](#android-app-hud-android). |
 | `hud-dash/fake_hud.py` | Pretends to be the HUD and records a sender's stream to MP4 (`--port`, `--seconds`, `--out`) to preview it on the phone. |
 | `windows-sender/hud_sender.py` | Windows desktop sender (ffmpeg `gdigrab` + low-latency libx264, ~100 ms capture-to-decode locally). `--monitor` captures a single display; capture restarts by itself after UAC prompts or the lock screen. |
 | `windows-sender/hud_virtual_display.py` | Creates a virtual monitor at the HUD's resolution (Parsec Virtual Display Driver) and keeps it alive. |
@@ -219,6 +219,26 @@ Setup in the app:
 
 Tap **Start dashboard**, then switch the HUD on. The app listens on port 28329
 like Mirroring and `hud_dash.py`, so only one of them can run at a time.
+
+### Navigation
+
+- **Set a destination:** search in the Navigate card, or share a place from
+  Google Maps (Share → HUD Dash). `geo:` and `google.navigation:` links work
+  too.
+- **On the HUD:**
+  - a turn arrow, the distance to the turn, the instruction and the street;
+  - the route line on the map;
+  - remaining distance, time and arrival.
+- **Voice prompts:** spoken through text-to-speech, lowering music while
+  they play. Turn them off in Options.
+- **Rerouting:** happens automatically when you leave the route.
+- **Ending:** navigation ends on arrival. You can also end it from the app,
+  the notification, or the ✕ on the HUD (tap twice).
+- **Servers and privacy:**
+  - Place search uses OpenStreetMap Nominatim; routes use the public OSRM
+    server. Both are free and ask for light use, and there is no traffic data.
+  - Each request sends your position and the destination to those servers.
+  - Resolving a `maps.app.goo.gl` short link sends one request to Google.
 
 ### HUD touch and the phone screen
 

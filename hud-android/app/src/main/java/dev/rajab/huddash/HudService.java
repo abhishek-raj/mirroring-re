@@ -9,13 +9,19 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.Canvas;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.Log;
 
 import java.io.IOException;
+import java.util.Locale;
 
 /** Foreground service running the dashboard server while the app is "on". */
 public final class HudService extends Service {
@@ -24,6 +30,7 @@ public final class HudService extends Service {
     static final String ACTION_ZOOM_IN = "dev.rajab.huddash.ZOOM_IN";
     static final String ACTION_ZOOM_OUT = "dev.rajab.huddash.ZOOM_OUT";
     static final String ACTION_ZOOM_AUTO = "dev.rajab.huddash.ZOOM_AUTO";
+    static final String ACTION_END_NAV = "dev.rajab.huddash.END_NAV";
     private static final String CHANNEL = "hud";
     private static final int NOTIFICATION_ID = 1;
     private static final long TICK_MS = 500;
@@ -47,6 +54,13 @@ public final class HudService extends Service {
     private String shownStatus;
     private int ticks;
     private boolean failed;
+    private boolean shownNav;
+    /** Until when a second tap on the HUD's end-navigation button ends navigation. */
+    private volatile long endArmedUntil;
+    private TextToSpeech tts;
+    private boolean ttsReady;
+    private String pendingSpeech;
+    private AudioFocusRequest focus;
 
     /** Starts the service; false (and nothing started) without location permission. */
     static boolean start(Context c) {
@@ -111,6 +125,7 @@ public final class HudService extends Service {
             Log.e(TAG, "bind", e);
             server = null;
         }
+        Navigator.INSTANCE.setSpeaker(this::speak);
         main.post(tick);
     }
 
@@ -125,6 +140,8 @@ public final class HudService extends Service {
             zoom.zoomOut();
         } else if (ACTION_ZOOM_AUTO.equals(a)) {
             zoom.resetAuto();
+        } else if (ACTION_END_NAV.equals(a)) {
+            Navigator.INSTANCE.stop();
         }
         // Not sticky: a system restart is a background start, which Android refuses
         // for location foreground services.
@@ -135,6 +152,12 @@ public final class HudService extends Service {
     public void onDestroy() {
         main.removeCallbacks(tick);
         if (instance == this) instance = null;
+        if (!failed) {
+            Navigator.INSTANCE.setSpeaker(null);
+            Navigator.INSTANCE.stop();
+        }
+        if (tts != null) tts.shutdown();
+        if (focus != null) getSystemService(AudioManager.class).abandonAudioFocusRequest(focus);
         if (server != null) server.stop();
         if (location != null) location.stop();
         if (tiles != null) tiles.close();
@@ -167,8 +190,12 @@ public final class HudService extends Service {
                         : "waiting for location\u2026";
                 if (server != null) server.checkStale();
                 TouchCaptureService.update(streaming() && Prefs.touch(HudService.this));
-                if (!status.equals(shownStatus)) {
+                Navigator.INSTANCE.update(f, System.currentTimeMillis());
+                boolean nav = Navigator.INSTANCE.active();
+                gestures.setEndNavShown(nav);
+                if (!status.equals(shownStatus) || nav != shownNav) {
                     shownStatus = status;
+                    shownNav = nav;
                     getSystemService(NotificationManager.class).notify(NOTIFICATION_ID, notification(status));
                 }
             } catch (RuntimeException e) {
@@ -189,6 +216,15 @@ public final class HudService extends Service {
             case ZOOM_OUT:
                 zoom.zoomOut();
                 break;
+            case END_NAV:
+                long now = System.currentTimeMillis();
+                if (now < endArmedUntil) {
+                    endArmedUntil = 0;
+                    Navigator.INSTANCE.stop();
+                } else {
+                    endArmedUntil = now + Layout.END_CONFIRM_MS;
+                }
+                break;
             default:
                 break;
         }
@@ -208,22 +244,87 @@ public final class HudService extends Service {
         s.track = nowPlaying.track();
         if (showTouches) s.touchDot = gestures.lastTouch(now);
         s.noFixMessage = noFixMessage;
+        s.nav = Navigator.INSTANCE.snapshot();
+        s.endArmed = s.nav != null && now < endArmedUntil;
         renderer.draw(c, s);
+    }
+
+    /** Speaks a navigation prompt if voice prompts are on, ducking music. Main thread. */
+    private void speak(String text) {
+        if (!Prefs.voice(this)) return;
+        if (tts == null) {
+            pendingSpeech = text;
+            tts = new TextToSpeech(this, st -> {
+                if (st != TextToSpeech.SUCCESS || tts == null) {
+                    Log.w(TAG, "text-to-speech unavailable");
+                    return;
+                }
+                ttsReady = true;
+                tts.setAudioAttributes(speechAttributes());
+                if (!"en".equals(Locale.getDefault().getLanguage())) tts.setLanguage(Locale.UK);
+                tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                    @Override
+                    public void onStart(String id) {}
+
+                    @Override
+                    public void onDone(String id) {
+                        releaseFocus();
+                    }
+
+                    @Override
+                    public void onError(String id) {
+                        releaseFocus();
+                    }
+                });
+                if (pendingSpeech != null) say(pendingSpeech);
+                pendingSpeech = null;
+            });
+            return;
+        }
+        if (!ttsReady) {
+            pendingSpeech = text;
+            return;
+        }
+        say(text);
+    }
+
+    private void say(String text) {
+        AudioManager am = getSystemService(AudioManager.class);
+        if (focus == null) {
+            focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(speechAttributes()).build();
+        }
+        am.requestAudioFocus(focus);
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "nav");
+    }
+
+    private void releaseFocus() {
+        AudioFocusRequest f = focus;
+        if (f != null) getSystemService(AudioManager.class).abandonAudioFocusRequest(f);
+    }
+
+    private static AudioAttributes speechAttributes() {
+        return new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build();
     }
 
     private Notification notification(String text) {
         Intent open = new Intent(this, MainActivity.class).setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        return new Notification.Builder(this, CHANNEL)
+        Notification.Builder b = new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_mylocation)
                 .setContentTitle("HUD dashboard")
                 .setContentText(text)
                 .setOngoing(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
-                .addAction(action("Zoom \u2212", ACTION_ZOOM_OUT, 1))
-                .addAction(action("Auto", ACTION_ZOOM_AUTO, 2))
-                .addAction(action("Zoom +", ACTION_ZOOM_IN, 3))
-                .addAction(action("Stop", ACTION_STOP, 4))
-                .build();
+                .addAction(action("Zoom \u2212", ACTION_ZOOM_OUT, 1));
+        if (Navigator.INSTANCE.active()) {
+            b.addAction(action("Zoom +", ACTION_ZOOM_IN, 3)).addAction(action("End nav", ACTION_END_NAV, 5));
+        } else {
+            b.addAction(action("Auto", ACTION_ZOOM_AUTO, 2)).addAction(action("Zoom +", ACTION_ZOOM_IN, 3));
+        }
+        return b.addAction(action("Stop", ACTION_STOP, 4)).build();
     }
 
     private Notification.Action action(String label, String act, int req) {

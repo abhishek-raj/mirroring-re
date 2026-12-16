@@ -24,6 +24,9 @@ final class Renderer {
         NowPlaying.Track track;
         MapGestures.Button pressed = MapGestures.Button.NONE;
         float[] touchDot;
+        Navigator.Snapshot nav;
+        /** The end-navigation button was tapped once; the next tap ends navigation. */
+        boolean endArmed;
     }
 
     private static final int BG = Color.rgb(12, 14, 20);
@@ -32,6 +35,8 @@ final class Renderer {
     private static final int AMBER = Color.rgb(220, 160, 80);
     private static final int LINE = Color.rgb(60, 65, 80);
     private static final int BLUE = Color.rgb(30, 120, 255);
+    private static final int ROUTE = Color.rgb(70, 160, 255);
+    private static final int STREET = Color.rgb(140, 200, 255);
 
     private final Tiles tiles;
     private final Paint text = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -41,6 +46,7 @@ final class Renderer {
     private final SimpleDateFormat clock = new SimpleDateFormat("HH:mm", Locale.getDefault());
     private final SimpleDateFormat date = new SimpleDateFormat("EEE dd MMM  :ss", Locale.getDefault());
     private final Path path = new Path();
+    private final Path head = new Path();
     private final RectF rect = new RectF();
 
     Renderer(Tiles tiles) {
@@ -57,7 +63,7 @@ final class Renderer {
         } else {
             centred(c, s.noFixMessage, Layout.PANEL_W + Layout.MAP_W / 2f, Layout.H / 2f, 36, Color.rgb(200, 200, 200));
         }
-        drawPanel(c, s, now);
+        if (s.nav != null) drawNavPanel(c, s, now); else drawPanel(c, s, now);
         if (s.touchDot != null) {
             fill.setColor(Color.argb(160, 255, 60, 200));
             c.drawCircle(s.touchDot[0], s.touchDot[1], 22, fill);
@@ -69,26 +75,194 @@ final class Renderer {
         centred(c, clock.format(d), Layout.PANEL_W / 2f, 140, 120, Color.WHITE);
         centred(c, date.format(d), Layout.PANEL_W / 2f, 245, 36, DIM);
         line(c, 300);
-        Fix f = s.fix;
+        speedAndStatus(c, s.fix, now, 400, 470, 600);
+        if (s.fix != null) {
+            Fix f = s.fix;
+            centred(c, String.format(Locale.ROOT, "%.5f, %.5f", f.lat, f.lon), Layout.PANEL_W / 2f, 560, 22, DIM);
+        }
+        song(c, s.track);
+    }
+
+    private void drawNavPanel(Canvas c, State s, long now) {
+        Navigator.Snapshot n = s.nav;
+        Route.Progress p = n.progress;
+        float cx = Layout.PANEL_W / 2f;
+        if (n.route == null || p == null) {
+            centred(c, n.message == null ? "" : n.message, cx, 130, 34, AMBER);
+            centred(c, fit(n.destName, 28, Layout.PANEL_W - 60), cx, 190, 28, DIM);
+        } else {
+            Route.Step st = n.route.steps.get(p.next);
+            arrow(c, st, 105, 118, 150);
+            left(c, fit(Route.formatDistance(p.toNext), 60, Layout.PANEL_W - 200 - 70), 195, 118, 60, Color.WHITE);
+            left(c, fit(Guidance.action(st), 34, Layout.PANEL_W - 60), 30, 220, 34, Color.WHITE);
+            String sub = s.endArmed ? "Tap \u2715 again to end" : n.message != null ? n.message : st.name;
+            int color = s.endArmed || n.message != null ? AMBER : STREET;
+            if (!sub.isEmpty()) left(c, fit(sub, 30, Layout.PANEL_W - 60), 30, 264, 30, color);
+        }
+        endButton(c, s.endArmed);
+        line(c, 300);
+        speedAndStatus(c, s.fix, now, 385, 450, 600);
+        Date d = new Date(now);
+        if (p != null) {
+            centred(c, Route.formatDistance(p.remaining) + "  \u00b7  " + duration(p.remainingSeconds), cx, 512, 32, Color.WHITE);
+            centred(c, "arrive " + clock.format(new Date(now + Math.round(p.remainingSeconds * 1000))) + "   \u00b7   now " + clock.format(d),
+                    cx, 556, 24, DIM);
+        } else {
+            centred(c, clock.format(d), cx, 530, 56, Color.WHITE);
+        }
+        song(c, s.track);
+    }
+
+    /** Speed (number at y1, unit at y2) and GPS status at y4; "no GPS fix" otherwise. */
+    private void speedAndStatus(Canvas c, Fix f, long now, float y1, float y2, float y4) {
+        float cx = Layout.PANEL_W / 2f;
         if (f != null) {
             double kmh = Double.isNaN(f.speed) ? 0 : f.speed * 3.6;
-            centred(c, String.valueOf(Math.round(kmh)), Layout.PANEL_W / 2f, 400, 96, GREEN);
-            centred(c, "km/h", Layout.PANEL_W / 2f, 470, 36, DIM);
-            centred(c, String.format(Locale.ROOT, "%.5f, %.5f", f.lat, f.lon), Layout.PANEL_W / 2f, 560, 22, DIM);
+            centred(c, String.valueOf(Math.round(kmh)), cx, y1, 96, GREEN);
+            centred(c, "km/h", cx, y2, 36, DIM);
             long age = (now - f.received) / 1000;
             String status = String.format(Locale.ROOT, "%s \u00b1%dm", f.provider, Math.round(f.accuracy));
             if (age >= 10) status += "  (" + age + "s old)";
-            centred(c, status, Layout.PANEL_W / 2f, 600, 22, age >= 10 ? AMBER : Color.rgb(120, 130, 150));
+            centred(c, status, cx, y4, 22, age >= 10 ? AMBER : Color.rgb(120, 130, 150));
         } else {
-            centred(c, "no GPS fix", Layout.PANEL_W / 2f, 420, 36, AMBER);
+            centred(c, "no GPS fix", cx, (y1 + y2) / 2, 36, AMBER);
         }
-        NowPlaying.Track t = s.track;
-        if (t != null) {
-            line(c, 628);
-            left(c, t.playing ? "\u266b" : "\u2016", 40, 662, 28, t.playing ? GREEN : DIM);
-            left(c, fit(t.title, 28, Layout.PANEL_W - 120), 80, 662, 28, Color.WHITE);
-            if (!t.artist.isEmpty()) left(c, fit(t.artist, 22, Layout.PANEL_W - 120), 80, 698, 22, DIM);
+    }
+
+    private void song(Canvas c, NowPlaying.Track t) {
+        if (t == null) return;
+        line(c, 628);
+        left(c, t.playing ? "\u266b" : "\u2016", 40, 662, 28, t.playing ? GREEN : DIM);
+        left(c, fit(t.title, 28, Layout.PANEL_W - 120), 80, 662, 28, Color.WHITE);
+        if (!t.artist.isEmpty()) left(c, fit(t.artist, 22, Layout.PANEL_W - 120), 80, 698, 22, DIM);
+    }
+
+    private static String duration(double secs) {
+        long min = Math.round(secs / 60);
+        if (min < 60) return Math.max(1, min) + " min";
+        return String.format(Locale.ROOT, "%d h %02d min", min / 60, min % 60);
+    }
+
+    private void endButton(Canvas c, boolean armed) {
+        fill.setColor(armed ? Color.rgb(200, 60, 50) : Color.rgb(40, 44, 56));
+        c.drawCircle(Layout.END_X, Layout.END_Y, Layout.END_R, fill);
+        centred(c, "\u2715", Layout.END_X, Layout.END_Y, 30, Color.WHITE);
+    }
+
+    /** Manoeuvre arrow in a box of {@code size} centred on (cx, cy). */
+    private void arrow(Canvas c, Route.Step st, float cx, float cy, float size) {
+        String m = st.modifier == null ? "" : st.modifier;
+        stroke.setColor(Color.WHITE);
+        stroke.setStrokeWidth(size * 0.12f);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        fill.setColor(Color.WHITE);
+        float bottom = cy + size * 0.45f;
+        if (st.type.equals("arrive")) {
+            float r = size * 0.22f, py = cy - size * 0.1f;
+            path.reset();
+            path.moveTo(cx - r * 0.9f, py + r * 0.45f);
+            path.lineTo(cx, cy + size * 0.42f);
+            path.lineTo(cx + r * 0.9f, py + r * 0.45f);
+            path.close();
+            c.drawPath(path, fill);
+            c.drawCircle(cx, py, r, fill);
+            fill.setColor(BG);
+            c.drawCircle(cx, py, r * 0.42f, fill);
+        } else if (m.equals("uturn")) {
+            float w = size * 0.2f, top = cy - size * 0.2f;
+            path.reset();
+            path.moveTo(cx + w, bottom);
+            path.lineTo(cx + w, top);
+            rect.set(cx - w, top - w, cx + w, top + w);
+            path.arcTo(rect, 0, -180, false);
+            path.lineTo(cx - w, cy + size * 0.12f);
+            c.drawPath(path, stroke);
+            arrowHead(c, cx - w, cy + size * 0.3f, 180, size);
+        } else if (st.type.startsWith("roundabout") || st.type.startsWith("rotary") || st.type.startsWith("exit r")) {
+            double a = Math.toRadians(angle(m));
+            float r = size * 0.2f;
+            c.drawLine(cx, bottom, cx, cy + r, stroke);
+            c.drawCircle(cx, cy, r, stroke);
+            float ex = (float) (cx + size * 0.34 * Math.sin(a)), ey = (float) (cy - size * 0.34 * Math.cos(a));
+            c.drawLine((float) (cx + r * Math.sin(a)), (float) (cy - r * Math.cos(a)), ex, ey, stroke);
+            arrowHead(c, (float) (cx + size * 0.46 * Math.sin(a)), (float) (cy - size * 0.46 * Math.cos(a)), angle(m), size);
+        } else {
+            double deg = angle(m), a = Math.toRadians(deg);
+            float jy = deg == 0 ? cy : cy + size * 0.08f;
+            float len = deg == 0 ? size * 0.3f : size * 0.26f;
+            float ex = (float) (cx + len * Math.sin(a)), ey = (float) (jy - len * Math.cos(a));
+            path.reset();
+            path.moveTo(cx, bottom);
+            path.lineTo(cx, jy);
+            path.lineTo(ex, ey);
+            c.drawPath(path, stroke);
+            float tip = size * 0.14f;
+            arrowHead(c, (float) (ex + tip * Math.sin(a)), (float) (ey - tip * Math.cos(a)), deg, size);
         }
+        stroke.setStrokeCap(Paint.Cap.BUTT);
+        stroke.setStrokeJoin(Paint.Join.MITER);
+    }
+
+    /** Filled arrow head with its tip at (x, y), pointing at {@code deg} (0 = up, clockwise). */
+    private void arrowHead(Canvas c, float x, float y, double deg, float size) {
+        double a = Math.toRadians(deg);
+        float h = size * 0.24f, w = size * 0.2f;
+        float sx = (float) Math.sin(a), sy = (float) -Math.cos(a);
+        float bx = x - sx * h, by = y - sy * h;
+        head.reset();
+        head.moveTo(x, y);
+        head.lineTo(bx - sy * w, by + sx * w);
+        head.lineTo(bx + sy * w, by - sx * w);
+        head.close();
+        fill.setColor(Color.WHITE);
+        c.drawPath(head, fill);
+    }
+
+    private static double angle(String modifier) {
+        switch (modifier) {
+            case "slight right": return 45;
+            case "right": return 90;
+            case "sharp right": return 135;
+            case "slight left": return -45;
+            case "left": return -90;
+            case "sharp left": return -135;
+            default: return 0;
+        }
+    }
+
+    private void drawRoute(Canvas c, Route r, double along, int z, double left, double top) {
+        int i = 1;
+        while (i < r.cum.length - 1 && r.cum[i] <= along) i++;
+        double seg = r.cum[i] - r.cum[i - 1];
+        double t = seg > 0 ? Math.max(0, Math.min(1, (along - r.cum[i - 1]) / seg)) : 0;
+        double sLat = r.lat[i - 1] + t * (r.lat[i] - r.lat[i - 1]), sLon = r.lon[i - 1] + t * (r.lon[i] - r.lon[i - 1]);
+        path.reset();
+        float px = (float) (Layout.PANEL_W + Geo.worldX(sLon, z) - left), py = (float) (Geo.worldY(sLat, z) - top);
+        path.moveTo(px, py);
+        for (; i < r.lat.length; i++) {
+            float x = (float) (Layout.PANEL_W + Geo.worldX(r.lon[i], z) - left), y = (float) (Geo.worldY(r.lat[i], z) - top);
+            if (i < r.lat.length - 1 && Math.abs(x - px) + Math.abs(y - py) < 3) continue;
+            path.lineTo(x, y);
+            px = x;
+            py = y;
+        }
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        stroke.setColor(Color.rgb(10, 40, 90));
+        stroke.setStrokeWidth(15);
+        c.drawPath(path, stroke);
+        stroke.setColor(ROUTE);
+        stroke.setStrokeWidth(9);
+        c.drawPath(path, stroke);
+        stroke.setStrokeCap(Paint.Cap.BUTT);
+        stroke.setStrokeJoin(Paint.Join.MITER);
+        float dx = (float) (Layout.PANEL_W + Geo.worldX(r.destLon(), z) - left), dy = (float) (Geo.worldY(r.destLat(), z) - top);
+        fill.setColor(Color.rgb(230, 60, 60));
+        c.drawCircle(dx, dy, 13, fill);
+        stroke.setColor(Color.WHITE);
+        stroke.setStrokeWidth(4);
+        c.drawCircle(dx, dy, 13, stroke);
     }
 
     private void drawMap(Canvas c, State s) {
@@ -108,6 +282,10 @@ final class Renderer {
                 rect.set(x, y, x + 256, y + 256);
                 c.drawBitmap(b, null, rect, bitmap);
             }
+        }
+        Navigator.Snapshot nav = s.nav;
+        if (nav != null && nav.route != null) {
+            drawRoute(c, nav.route, nav.progress == null ? 0 : nav.progress.along, z, left, top);
         }
         Fix f = s.fix;
         if (f != null) {

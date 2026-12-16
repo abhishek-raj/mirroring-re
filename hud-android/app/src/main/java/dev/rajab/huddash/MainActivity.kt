@@ -52,13 +52,47 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import android.location.Location
+import android.location.LocationManager
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Start/stop, setup and diagnostics. */
 class MainActivity : ComponentActivity() {
+    /** Text or URI shared to the app (a destination), waiting to be handled by the UI. */
+    private val shared = mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        setContent { HudTheme { MainScreen() } }
+        if (savedInstanceState == null) shared.value = sharedText(intent)
+        setContent { HudTheme { MainScreen(shared) } }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        sharedText(intent)?.let { shared.value = it }
+    }
+
+    private fun sharedText(i: Intent?): String? = when (i?.action) {
+        Intent.ACTION_SEND -> i.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() }
+        Intent.ACTION_VIEW -> i.dataString
+        else -> null
     }
 }
 
@@ -72,6 +106,7 @@ private data class UiState(
     val media: Boolean = false,
     val touchService: Boolean = false,
     val devices: List<Device> = emptyList(),
+    val nav: Navigator.Snapshot? = null,
 )
 
 private fun Context.granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
@@ -87,6 +122,7 @@ private fun readState(c: Context): UiState {
         media = listeners?.split(':')?.contains(listener) == true,
         touchService = TouchCaptureService.connected(),
         devices = devices(c),
+        nav = Navigator.INSTANCE.snapshot(),
     )
 }
 
@@ -107,8 +143,21 @@ private fun devices(c: Context): List<Device> {
     }.sortedWith(compareByDescending<Device> { it.external && it.touchscreen }.thenByDescending { it.external })
 }
 
+/** Last known position for search bias and result distances, or null. */
+private fun lastLocation(c: Context): Location? {
+    if (!c.granted(Manifest.permission.ACCESS_FINE_LOCATION)) return null
+    val lm = c.getSystemService(LocationManager::class.java)
+    return try {
+        listOf(LocationManager.FUSED_PROVIDER, LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
+            .mapNotNull { lm.getLastKnownLocation(it) }
+            .maxByOrNull { it.time }
+    } catch (e: Exception) {
+        null
+    }
+}
+
 @Composable
-private fun MainScreen() {
+private fun MainScreen(shared: MutableState<String?>) {
     val context = LocalContext.current
     var state by remember { mutableStateOf(readState(context)) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
@@ -145,6 +194,65 @@ private fun MainScreen() {
         state = readState(context)
     }
 
+    val scope = rememberCoroutineScope()
+    var query by rememberSaveable { mutableStateOf("") }
+    var results by remember { mutableStateOf<List<NavApi.Place>>(emptyList()) }
+    var searchMessage by remember { mutableStateOf<String?>(null) }
+    var here by remember { mutableStateOf<Location?>(null) }
+    val navigateTo = { name: String, lat: Double, lon: Double ->
+        Navigator.INSTANCE.start(name, lat, lon)
+        results = emptyList()
+        searchMessage = null
+        if (HudService.instance == null) start()
+        state = readState(context)
+    }
+    val search = { q: String ->
+        if (q.isNotBlank()) {
+            scope.launch {
+                searchMessage = "Searching\u2026"
+                results = emptyList()
+                val loc = lastLocation(context)
+                here = loc
+                try {
+                    val found = withContext(Dispatchers.IO) {
+                        NavApi.search(q.trim(), loc?.latitude ?: Double.NaN, loc?.longitude ?: Double.NaN)
+                    }
+                    results = found
+                    searchMessage = if (found.isEmpty()) "Nothing found" else null
+                } catch (e: IOException) {
+                    searchMessage = "Search failed: ${e.message}"
+                }
+            }
+        }
+    }
+    LaunchedEffect(shared.value) {
+        val text = shared.value ?: return@LaunchedEffect
+        shared.value = null
+        // Clearing shared.value restarts this effect, so the lookup runs in the screen's scope.
+        scope.launch {
+            val s = NavApi.parseShared(text)
+            if (s.hasCoords()) {
+                navigateTo(s.name, s.lat, s.lon)
+                return@launch
+            }
+            searchMessage = "Opening shared place\u2026"
+            val c = try {
+                withContext(Dispatchers.IO) { NavApi.resolve(text) }
+            } catch (e: IOException) {
+                null
+            }
+            val title = text.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("http") }
+            if (c != null) {
+                navigateTo(title ?: "Shared location", c[0], c[1])
+            } else if (s.name.isNotBlank()) {
+                query = s.name
+                search(s.name)
+            } else {
+                searchMessage = "Couldn't read that location"
+            }
+        }
+    }
+
     Scaffold { padding ->
         Column(
             modifier = Modifier
@@ -163,6 +271,22 @@ private fun MainScreen() {
                 )
             }
             StatusCard(state, start, stop)
+
+            SectionTitle("Navigate")
+            NavCard(
+                nav = state.nav,
+                query = query,
+                onQuery = { query = it },
+                onSearch = { search(query) },
+                results = results,
+                message = searchMessage,
+                here = here,
+                onPick = { p -> navigateTo(p.name, p.lat, p.lon) },
+                onEnd = {
+                    Navigator.INSTANCE.stop()
+                    state = readState(context)
+                },
+            )
 
             SectionTitle("Setup")
             SetupCard(
@@ -259,6 +383,89 @@ private fun StatusCard(state: UiState, start: () -> Unit, stop: () -> Unit) {
 }
 
 @Composable
+private fun NavCard(
+    nav: Navigator.Snapshot?,
+    query: String,
+    onQuery: (String) -> Unit,
+    onSearch: () -> Unit,
+    results: List<NavApi.Place>,
+    message: String?,
+    here: Location?,
+    onPick: (NavApi.Place) -> Unit,
+    onEnd: () -> Unit,
+) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (nav != null) {
+                Text(nav.destName, style = MaterialTheme.typography.titleMedium)
+                val p = nav.progress
+                val line = when {
+                    nav.message != null -> nav.message
+                    p != null && nav.route != null -> {
+                        val st = nav.route.steps[p.next]
+                        val arrive = SimpleDateFormat("HH:mm", Locale.getDefault())
+                            .format(Date(System.currentTimeMillis() + (p.remainingSeconds * 1000).toLong()))
+                        "${Guidance.action(st)} in ${Route.formatDistance(p.toNext)} \u00b7 " +
+                            "${Route.formatDistance(p.remaining)} left \u00b7 arrive $arrive"
+                    }
+                    else -> ""
+                }
+                Text(line, style = MaterialTheme.typography.bodyMedium)
+                FilledTonalButton(onClick = onEnd, modifier = Modifier.fillMaxWidth()) { Text("End navigation") }
+                return@Column
+            }
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQuery,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                label = { Text("Where to?") },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    keyboard?.hide()
+                    onSearch()
+                }),
+                trailingIcon = {
+                    TextButton(onClick = {
+                        keyboard?.hide()
+                        onSearch()
+                    }, enabled = query.isNotBlank()) { Text("Search") }
+                },
+            )
+            if (message != null) {
+                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            results.forEach { p ->
+                val dist = here?.let {
+                    " \u00b7 " + Route.formatDistance(Route.distance(it.latitude, it.longitude, p.lat, p.lon))
+                } ?: ""
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { onPick(p) }
+                        .padding(vertical = 6.dp),
+                ) {
+                    Text(p.name, style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        p.address + dist,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                    )
+                }
+            }
+            Text(
+                "Or share a place from Google Maps to HUD Dash. Search and routes use the free " +
+                    "OpenStreetMap Nominatim and OSRM servers.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
 private fun SectionTitle(text: String) {
     Text(
         text,
@@ -293,6 +500,7 @@ private fun OptionsCard() {
     var auto by remember { mutableStateOf(Prefs.autoSwitch(context)) }
     var dots by remember { mutableStateOf(Prefs.showTouches(context)) }
     var angle90 by remember { mutableStateOf(Prefs.angle90(context)) }
+    var voice by remember { mutableStateOf(Prefs.voice(context)) }
     // Volume-down toggles TOUCH from the accessibility service.
     DisposableEffect(context) {
         val sp = Prefs.get(context)
@@ -304,6 +512,11 @@ private fun OptionsCard() {
     }
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(vertical = 4.dp)) {
+            SwitchRow("Voice prompts", "Speaks navigation turns, lowering music while it talks.", voice) {
+                voice = it
+                Prefs.set(context, Prefs.VOICE, it)
+            }
+            HorizontalDivider(Modifier.padding(horizontal = 16.dp))
             SwitchRow("Use HUD touch", "Phone touch pauses while the car display streams. Hold volume-down to toggle.", touch) {
                 touch = it
                 Prefs.set(context, Prefs.TOUCH, it)

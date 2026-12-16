@@ -9,6 +9,7 @@ final class Prefs {
     static final String AUTO_SWITCH = "auto_switch";
     static final String SHOW_TOUCHES = "show_touches";
     static final String ANGLE_90 = "angle_90";
+    static final String VOICE = "voice";
 
     private Prefs() {}
 
@@ -32,6 +33,11 @@ final class Prefs {
     /** VDAT angle 90 makes the HUD report touches over its whole screen (0 = central strip only). */
     static boolean angle90(Context c) {
         return get(c).getBoolean(ANGLE_90, true);
+    }
+
+    /** Spoken navigation prompts. */
+    static boolean voice(Context c) {
+        return get(c).getBoolean(VOICE, true);
     }
 
     static void set(Context c, String key, boolean v) {

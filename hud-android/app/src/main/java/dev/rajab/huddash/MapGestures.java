@@ -9,7 +9,7 @@ final class MapGestures {
     static final float DRAG_SLOP = 18f;
     static final long RECENTRE_AFTER_MS = 60_000;
 
-    enum Button { NONE, ZOOM_IN, ZOOM_OUT, RECENTRE }
+    enum Button { NONE, ZOOM_IN, ZOOM_OUT, RECENTRE, END_NAV }
 
     /** A map centre that differs from the GPS position, or null to follow GPS. */
     private double[] centre;
@@ -20,6 +20,12 @@ final class MapGestures {
     private int startZ;
     private Button pressed = Button.NONE;
     private float lastX = -1, lastY = -1;
+    private volatile boolean endNavShown;
+
+    /** Whether the end-navigation button is on screen (and so touchable). */
+    void setEndNavShown(boolean v) {
+        endNavShown = v;
+    }
 
     synchronized boolean panned() {
         return centre != null;
@@ -94,6 +100,7 @@ final class MapGestures {
         if (Layout.hit(x, y, Layout.BTN_X, Layout.ZOOM_IN_Y)) return Button.ZOOM_IN;
         if (Layout.hit(x, y, Layout.BTN_X, Layout.ZOOM_OUT_Y)) return Button.ZOOM_OUT;
         if (centre != null && Layout.hit(x, y, Layout.BTN_X, Layout.RECENTRE_Y)) return Button.RECENTRE;
+        if (endNavShown && Layout.hit(x, y, Layout.END_X, Layout.END_Y)) return Button.END_NAV;
         return Button.NONE;
     }
 }
