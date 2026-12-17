@@ -153,6 +153,20 @@ public class LogicTest {
     }
 
     @Test
+    public void musicButtonsOnlyWhenShown() {
+        MapGestures g = new MapGestures();
+        g.touch(MapGestures.DOWN, Layout.PLAY_X, Layout.MEDIA_Y, null, 16, 0);
+        assertEquals(MapGestures.Button.NONE, g.touch(MapGestures.UP, Layout.PLAY_X, Layout.MEDIA_Y, null, 16, 50));
+        g.setMediaShown(true);
+        int[][] taps = {{Layout.PREV_X, 0}, {Layout.PLAY_X, 1}, {Layout.NEXT_X, 2}};
+        MapGestures.Button[] want = {MapGestures.Button.PREV, MapGestures.Button.PLAY_PAUSE, MapGestures.Button.NEXT};
+        for (int[] t : taps) {
+            g.touch(MapGestures.DOWN, t[0], Layout.MEDIA_Y + 20, null, 16, 100);
+            assertEquals(want[t[1]], g.touch(MapGestures.UP, t[0], Layout.MEDIA_Y + 20, null, 16, 150));
+        }
+    }
+
+    @Test
     public void dragPansThenRecentre() {
         MapGestures g = new MapGestures();
         double[] gps = {52.5, 13.4};

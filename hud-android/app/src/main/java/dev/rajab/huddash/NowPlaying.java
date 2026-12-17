@@ -40,6 +40,7 @@ final class NowPlaying {
     private final MediaSessionManager msm;
     private final ComponentName listener;
     private volatile Track track;
+    private volatile MediaController controller;
     private volatile boolean allowed = true;
 
     NowPlaying(Context ctx) {
@@ -64,9 +65,11 @@ final class NowPlaying {
         } catch (SecurityException e) {
             allowed = false;
             track = null;
+            controller = null;
             return;
         }
         Track best = null;
+        MediaController bestController = null;
         for (MediaController c : sessions) {
             MediaMetadata m = c.getMetadata();
             if (m == null) continue;
@@ -75,10 +78,33 @@ final class NowPlaying {
             String artist = text(m, MediaMetadata.METADATA_KEY_ARTIST, MediaMetadata.METADATA_KEY_ALBUM_ARTIST);
             PlaybackState s = c.getPlaybackState();
             boolean playing = s != null && s.getState() == PlaybackState.STATE_PLAYING;
-            if (best == null || (playing && !best.playing)) best = new Track(title, artist, playing);
+            if (best == null || (playing && !best.playing)) {
+                best = new Track(title, artist, playing);
+                bestController = c;
+            }
             if (playing) break;
         }
         track = best;
+        controller = bestController;
+    }
+
+    /** Toggles play/pause on the shown song's player. Main thread. */
+    void playPause() {
+        MediaController c = controller;
+        if (c == null) return;
+        PlaybackState s = c.getPlaybackState();
+        if (s != null && s.getState() == PlaybackState.STATE_PLAYING) c.getTransportControls().pause();
+        else c.getTransportControls().play();
+    }
+
+    void next() {
+        MediaController c = controller;
+        if (c != null) c.getTransportControls().skipToNext();
+    }
+
+    void previous() {
+        MediaController c = controller;
+        if (c != null) c.getTransportControls().skipToPrevious();
     }
 
     private static String text(MediaMetadata m, String a, String b) {

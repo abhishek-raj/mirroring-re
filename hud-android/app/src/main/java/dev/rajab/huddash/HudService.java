@@ -196,6 +196,7 @@ public final class HudService extends Service {
                 Navigator.INSTANCE.update(f, System.currentTimeMillis());
                 boolean nav = Navigator.INSTANCE.active();
                 gestures.setEndNavShown(nav);
+                gestures.setMediaShown(nowPlaying.track() != null);
                 if (!status.equals(shownStatus) || nav != shownNav) {
                     shownStatus = status;
                     shownNav = nav;
@@ -219,6 +220,18 @@ public final class HudService extends Service {
             case ZOOM_OUT:
                 zoom.zoomOut();
                 break;
+            case PLAY_PAUSE:
+                nowPlaying.playPause();
+                refreshSongSoon();
+                break;
+            case NEXT:
+                nowPlaying.next();
+                refreshSongSoon();
+                break;
+            case PREV:
+                nowPlaying.previous();
+                refreshSongSoon();
+                break;
             case END_NAV:
                 long now = System.currentTimeMillis();
                 if (now < endArmedUntil) {
@@ -231,6 +244,11 @@ public final class HudService extends Service {
             default:
                 break;
         }
+    }
+
+    /** Shows the new song or play state without waiting for the next poll. */
+    private void refreshSongSoon() {
+        main.postDelayed(nowPlaying::poll, 300);
     }
 
     /** Encoder render thread. */

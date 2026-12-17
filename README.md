@@ -211,7 +211,8 @@ Setup in the app:
 
 - **Location**: speed, map position and auto zoom.
 - **Song display** (optional): notification access. Only the media player's
-  title and artist are read, never notifications.
+  title and artist are read, never notifications. With HUD touch on, the
+  ⏮ ⏯ ⏭ buttons under the song control the player.
 - **HUD touch** (optional): turn on the "HUD Dash touch" accessibility
   service. It reads no screen content. If Android says the setting is
   restricted (sideloaded app), open App info, tap ⋮ → Allow restricted

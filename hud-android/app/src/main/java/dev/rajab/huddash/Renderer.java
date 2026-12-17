@@ -80,7 +80,7 @@ final class Renderer {
             Fix f = s.fix;
             centred(c, String.format(Locale.ROOT, "%.5f, %.5f", f.lat, f.lon), Layout.PANEL_W / 2f, 560, 22, DIM);
         }
-        song(c, s.track);
+        song(c, s.track, s.pressed);
     }
 
     private void drawNavPanel(Canvas c, State s, long now) {
@@ -110,7 +110,7 @@ final class Renderer {
         } else {
             centred(c, clock.format(d), cx, 530, 56, Color.WHITE);
         }
-        song(c, s.track);
+        song(c, s.track, s.pressed);
     }
 
     /** Speed (number at y1, unit at y2) and GPS status at y4; "no GPS fix" otherwise. */
@@ -129,12 +129,44 @@ final class Renderer {
         }
     }
 
-    private void song(Canvas c, NowPlaying.Track t) {
+    /** Song title and artist, with previous / play-pause / next buttons below. */
+    private void song(Canvas c, NowPlaying.Track t, MapGestures.Button pressed) {
         if (t == null) return;
-        line(c, 628);
-        left(c, t.playing ? "\u266b" : "\u2016", 40, 662, 28, t.playing ? GREEN : DIM);
-        left(c, fit(t.title, 28, Layout.PANEL_W - 120), 80, 662, 28, Color.WHITE);
-        if (!t.artist.isEmpty()) left(c, fit(t.artist, 22, Layout.PANEL_W - 120), 80, 698, 22, DIM);
+        line(c, 618);
+        String label = t.artist.isEmpty() ? t.title : t.title + "  \u00b7  " + t.artist;
+        centred(c, fit(label, 24, Layout.PANEL_W - 60), Layout.PANEL_W / 2f, 641, 24, t.playing ? Color.WHITE : DIM);
+        mediaButton(c, Layout.PREV_X, pressed == MapGestures.Button.PREV);
+        mediaButton(c, Layout.PLAY_X, pressed == MapGestures.Button.PLAY_PAUSE);
+        mediaButton(c, Layout.NEXT_X, pressed == MapGestures.Button.NEXT);
+        float y = Layout.MEDIA_Y, s = 11;
+        fill.setColor(Color.WHITE);
+        // Previous: bar and left-pointing triangle.
+        c.drawRect(Layout.PREV_X - s - 3, y - s, Layout.PREV_X - s + 1, y + s, fill);
+        triangle(c, Layout.PREV_X + s, y, -1, s);
+        // Next: right-pointing triangle and bar.
+        triangle(c, Layout.NEXT_X - s, y, 1, s);
+        c.drawRect(Layout.NEXT_X + s - 1, y - s, Layout.NEXT_X + s + 3, y + s, fill);
+        if (t.playing) {
+            c.drawRect(Layout.PLAY_X - 9, y - s, Layout.PLAY_X - 3, y + s, fill);
+            c.drawRect(Layout.PLAY_X + 3, y - s, Layout.PLAY_X + 9, y + s, fill);
+        } else {
+            triangle(c, Layout.PLAY_X - 7, y, 1, s + 1);
+        }
+    }
+
+    private void mediaButton(Canvas c, int x, boolean pressed) {
+        fill.setColor(pressed ? Color.rgb(60, 110, 200) : Color.rgb(40, 44, 56));
+        c.drawCircle(x, Layout.MEDIA_Y, Layout.MEDIA_R, fill);
+    }
+
+    /** Triangle with its flat side at x, pointing right (dir 1) or left (-1), height 2h. */
+    private void triangle(Canvas c, float x, float y, int dir, float h) {
+        path.reset();
+        path.moveTo(x, y - h);
+        path.lineTo(x + dir * h * 1.7f, y);
+        path.lineTo(x, y + h);
+        path.close();
+        c.drawPath(path, fill);
     }
 
     private static String duration(double secs) {
